@@ -2,6 +2,8 @@
 simulation.py — AMV and Task classes for the AUV swarm simulation.
 Upgraded with 6-state LFSM from Miele, Lippi & Gasparri (IEEE TASE 2025).
 """
+import copy
+import math
 import os
 import pickle
 import random
@@ -97,6 +99,11 @@ class AMV:
         self.estimated_position = self.position.copy()
         self.dvl_drift_error = np.array([0.0, 0.0])
         self.total_dvl_drift = 0.0
+
+        # ── Neighbor telemetry (comms-received belief cache) ──────────────
+        self._telemetry_seq = 0
+        self.neighbor_telemetry = {}
+        self._seen_telemetry_ids = set()
 
     # ── Properties ──────────────────────────────────────────────────────────
 
@@ -633,6 +640,178 @@ class AMV:
                 self.fault_state in ("actuator_degraded_severe", "sensor_failure")
                 or self.energy < config.ENERGY_REALLOC_THRESHOLD
             )
+
+    # ── Decentralized Telemetry Pipeline ───────────────────────────────────
+
+    def generate_telemetry(self, current_timestep: int) -> dict:
+        """
+        Generate a telemetry snapshot strictly from this AMV's own local state.
+        """
+        self._telemetry_seq += 1
+        task_id = self.assigned_task.task_id if self.assigned_task is not None else None
+        task_status = self.assigned_task.status if self.assigned_task is not None else None
+        if len(self.trajectory) >= 2:
+            vel = self.trajectory[-1] - self.trajectory[-2]
+            vel_vec = [float(vel[0]), float(vel[1])]
+        else:
+            vel_vec = [0.0, 0.0]
+
+        return {
+            "type": "telemetry",
+            "amv_id": int(self.amv_id),
+            "position": [float(self.estimated_position[0]), float(self.estimated_position[1])],
+            "depth": float(self.depth),
+            "velocity": vel_vec,
+            "observed_speed": float(getattr(self, "observed_speed", self.speed)),
+            "energy": float(self.energy),
+            "fsm_state": str(self.fsm_state),
+            "fault_state": str(getattr(self, "declared_fault_state", self.fault_state)),
+            "availability": float(getattr(self, "availability", 1.0)),
+            "assigned_task_id": int(task_id) if task_id is not None else None,
+            "task_status": str(task_status) if task_status is not None else None,
+            "tasks_done": int(self.tasks_done),
+            "timestamp": int(current_timestep),
+            "seq_num": int(self._telemetry_seq),
+        }
+
+    @staticmethod
+    def _is_finite_pair(val) -> bool:
+        if not isinstance(val, (list, tuple)) or len(val) != 2:
+            return False
+        for elem in val:
+            if isinstance(elem, bool) or not isinstance(elem, (int, float)) or not math.isfinite(float(elem)):
+                return False
+        return True
+
+    @classmethod
+    def _validate_telemetry_payload(cls, payload) -> bool:
+        if not isinstance(payload, dict) or payload.get("type") != "telemetry":
+            return False
+        sender_id = payload.get("amv_id")
+        ts = payload.get("timestamp")
+        seq = payload.get("seq_num")
+        for iv, min_val in ((sender_id, None), (ts, 0), (seq, 1)):
+            if isinstance(iv, bool) or not isinstance(iv, int):
+                return False
+            if min_val is not None and iv < min_val:
+                return False
+        for fk in ("depth", "energy"):
+            fv = payload.get(fk)
+            if isinstance(fv, bool) or not isinstance(fv, (int, float)) or not math.isfinite(float(fv)):
+                return False
+        if not cls._is_finite_pair(payload.get("position")) or not cls._is_finite_pair(payload.get("velocity")):
+            return False
+        for sk in ("fsm_state", "fault_state"):
+            sv = payload.get(sk)
+            if not isinstance(sv, str) or not sv.strip():
+                return False
+        return True
+
+    def receive_telemetry(
+        self,
+        payload,
+        received_timestep: int,
+        message_id: str = None,
+        staleness_window: int = None,
+    ) -> dict:
+        """
+        Validate and ingest a telemetry payload into this AMV's local neighbor cache.
+        Handles duplicates and out-of-order messages without refreshing age/staleness.
+        """
+        if not self._validate_telemetry_payload(payload):
+            return {"accepted": False, "reason": "invalid"}
+
+        sender_id = payload["amv_id"]
+        if sender_id == self.amv_id:
+            return {"accepted": False, "reason": "self"}
+
+        if message_id is not None and message_id in self._seen_telemetry_ids:
+            return {"accepted": False, "reason": "duplicate"}
+
+        msg_ts = int(payload["timestamp"])
+        msg_seq = int(payload["seq_num"])
+        existing = self.neighbor_telemetry.get(sender_id)
+        if existing is not None:
+            if msg_seq == existing["seq_num"] and msg_ts == existing["msg_timestamp"]:
+                if message_id is not None:
+                    self._seen_telemetry_ids.add(message_id)
+                return {"accepted": False, "reason": "duplicate"}
+            if msg_seq < existing["seq_num"] or (msg_seq == existing["seq_num"] and msg_ts < existing["msg_timestamp"]):
+                if message_id is not None:
+                    self._seen_telemetry_ids.add(message_id)
+                return {"accepted": False, "reason": "out_of_order"}
+
+        if message_id is not None:
+            self._seen_telemetry_ids.add(message_id)
+
+        window = int(getattr(config, "TELEMETRY_STALENESS_WINDOW", 10) if staleness_window is None else staleness_window)
+        age = max(0, int(received_timestep) - msg_ts)
+        if age > window:
+            return {"accepted": False, "reason": "stale", "age": age, "is_stale": True}
+
+        self.neighbor_telemetry[sender_id] = {
+            "telemetry": copy.deepcopy(payload),
+            "msg_timestamp": msg_ts,
+            "last_received_timestep": int(received_timestep),
+            "seq_num": msg_seq,
+            "last_message_id": message_id,
+            "age": age,
+            "receive_age": 0,
+            "is_stale": False,
+        }
+        return {"accepted": True, "reason": "accepted", "age": age, "is_stale": False}
+
+    def refresh_telemetry_staleness(self, current_timestep: int, staleness_window: int = None):
+        """Recompute age and stale status for all cached neighbors at `current_timestep`."""
+        window = int(getattr(config, "TELEMETRY_STALENESS_WINDOW", 10) if staleness_window is None else staleness_window)
+        for entry in self.neighbor_telemetry.values():
+            age = max(0, int(current_timestep) - int(entry["msg_timestamp"]))
+            recv_age = max(0, int(current_timestep) - int(entry["last_received_timestep"]))
+            entry["age"] = age
+            entry["receive_age"] = recv_age
+            entry["is_stale"] = bool(age > window)
+
+    def is_neighbor_telemetry_stale(
+        self,
+        neighbor_id: int,
+        current_timestep: int = None,
+        staleness_window: int = None,
+    ) -> bool:
+        """
+        Return True if neighbor telemetry is missing or stale.
+        A missing/delayed neighbor is never treated as fresh or healthy.
+        """
+        entry = self.neighbor_telemetry.get(neighbor_id)
+        if entry is None:
+            return True
+        if current_timestep is not None:
+            window = int(getattr(config, "TELEMETRY_STALENESS_WINDOW", 10) if staleness_window is None else staleness_window)
+            age = max(0, int(current_timestep) - int(entry["msg_timestamp"]))
+            entry["age"] = age
+            entry["receive_age"] = max(0, int(current_timestep) - int(entry["last_received_timestep"]))
+            entry["is_stale"] = bool(age > window)
+        return bool(entry["is_stale"])
+
+    def get_neighbor_telemetry(
+        self,
+        neighbor_id: int,
+        current_timestep: int = None,
+        staleness_window: int = None,
+        allow_stale: bool = False,
+    ):
+        """
+        Return cached telemetry record for `neighbor_id`, or None if missing
+        (or stale when `allow_stale=False`).
+        """
+        stale = self.is_neighbor_telemetry_stale(
+            neighbor_id,
+            current_timestep=current_timestep,
+            staleness_window=staleness_window,
+        )
+        entry = self.neighbor_telemetry.get(neighbor_id)
+        if entry is None or (stale and not allow_stale):
+            return None
+        return entry
 
     def __repr__(self):
         task_id = self.assigned_task.task_id if self.assigned_task else None

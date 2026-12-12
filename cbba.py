@@ -144,7 +144,10 @@ class CBBAAllocator:
             paths_snapshot = copy.deepcopy(self.paths)
 
             # A. Phase 2: Consensus / Deconfliction
-            delivered = comms_mesh.deliver_messages(current_timestep)
+            if getattr(config, "TYPED_INBOX_ENABLED", False):
+                delivered = comms_mesh.deliver_messages(current_timestep, message_types=("cbba",))
+            else:
+                delivered = comms_mesh.deliver_messages(current_timestep)
             for i in range(self.n_amvs):
                 payloads = delivered.get(i, [])
                 for payload in payloads:

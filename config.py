@@ -79,10 +79,23 @@ AVAILABILITY = {
 }
 
 # ─── Comms ──────────────────────────────────────────────────────────────────────
-ACOUSTIC_RANGE = 3000         # meters
-SOUND_SPEED = 1500            # m/s
-TIMESTEP_DURATION_MS = 100
-GRAPH_REBUILD_INTERVAL = 10
+# Communication latency scheduling convention:
+#   - Physical acoustic latency (propagation + serialization + processing + jitter)
+#     is computed in milliseconds (ms).
+#   - Discrete delivery scheduling (sent_at, delivery_at, ttl) uses integer
+#     simulation timesteps, where TIMESTEP_DURATION_MS (100 ms) is the configured
+#     communication scheduling conversion interval:
+#         delay_steps = ceil(latency_ms / TIMESTEP_DURATION_MS)
+#   - Scope limit: TIMESTEP_DURATION_MS defines ONLY the acoustic latency
+#     scheduling quantum. It does NOT establish a validated global physical-time
+#     duration per simulation iteration (AMV movement SPEED in m/timestep, dwell
+#     times, fault update intervals, energy drain, and 1-row/step sensor replay
+#     remain discrete timestep-indexed parameters without unified wall-clock
+#     calibration).
+ACOUSTIC_RANGE = 3000         # meters (fallback when depth-aware OceanEnvironment is absent)
+SOUND_SPEED = 1500            # m/s (fallback when OceanEnvironment is absent)
+TIMESTEP_DURATION_MS = 100    # configured conversion interval (ms) for comms latency scheduling
+GRAPH_REBUILD_INTERVAL = 10   # timesteps
 
 # ─── Bidding weights ───────────────────────────────────────────────────────────
 BID_W1 = 0.4   # distance
@@ -135,6 +148,38 @@ ACOUSTIC_RANGE_SURFACE = 600   # meters at surface
 ACOUSTIC_RANGE_DEEP = 400      # meters at 150m depth
 THERMOCLINE_PENALTY = 0.15     # extra packet loss across thermocline
 EPSILON_LAMBDA = 0.05          # algebraic connectivity threshold
+
+# ─── Stage 2B: Communication Model Extensions (SmartCom defaults preserved) ────
+LEGACY_COMMS_MODE = True            # True preserves SmartCom comms behavior by default
+
+# Normalized logistic packet-loss model: plp(d, R) = 1 / (1 + exp(-(d/R - u0) / s))
+PLP_NORMALIZED_ENABLED = False      # False keeps legacy 300m scale; True normalizes by range R
+PLP_MIDPOINT_FRACTION = 0.70        # Normalized range midpoint u0 (50% loss at 0.70 * R)
+PLP_SLOPE_FRACTION = 0.10           # Normalized scale s (matches legacy 300m / 3000m ratio)
+PLP_LEGACY_SCALE_M = 300.0          # Legacy fixed denominator (meters) when legacy mode is active
+PLP_MAX_PROB = 1.0                  # Upper clamp after adding THERMOCLINE_PENALTY
+
+# Latency, serialization & retry fairness (ms, bits, bps)
+NEGOTIATION_DELAY_ENABLED = False   # False preserves zero-delay negotiation; True enforces latency
+MIN_DELIVERY_DELAY_STEPS = 1        # Floor (timesteps) when realistic negotiation delay is enabled
+TX_SERIALIZATION_DELAY_ENABLED = False  # False omits tx/proc delay; True adds bits/bps + proc
+ACOUSTIC_BITRATE_BPS = 2400.0       # Nominal underwater acoustic modem bitrate (bits/sec)
+DEFAULT_MSG_BITS = 512              # Nominal control/negotiation message size (bits)
+TELEMETRY_MSG_BITS = 512            # Nominal neighbor telemetry snapshot size (bits)
+COMM_PROCESSING_DELAY_MS = 10.0     # Fixed per-hop framing and verification delay (ms)
+COMM_JITTER_MS = 0.0                # Upper bound on bounded latency jitter (ms)
+UNIFORM_RETRIES_ENABLED = False     # False preserves auction vs CBBA retry asymmetry
+MESSAGE_MAX_ATTEMPTS = 1            # Uniform Bernoulli attempts when UNIFORM_RETRIES_ENABLED=True
+
+# Queueing, TTL expiration & telemetry transport (timesteps)
+TYPED_INBOX_ENABLED = False         # False preserves legacy pop-all; True keeps per-type inbox
+MESSAGE_TTL_ENABLED = False         # False disables envelope expiration; True drops expired packets
+DEFAULT_MESSAGE_TTL_STEPS = 10      # Default envelope TTL (discrete simulation timesteps)
+NEGOTIATION_TTL_STEPS = 10          # TTL for auction, outbid, edmc, deadlock_alert, cbba, pause_rank
+TELEMETRY_TTL_STEPS = 10            # TTL for neighbor telemetry packets
+TELEMETRY_ENABLED = False           # False disables acoustic telemetry broadcast
+TELEMETRY_INTERVAL_STEPS = 1        # Timesteps between telemetry broadcasts when enabled
+TELEMETRY_STALENESS_WINDOW = 10     # Age (timesteps) after which cached telemetry is stale
 
 # ─── Live 3D Visualization ─────────────────────────────────────────────────────
 LIVE_VIZ_ENABLED = True
@@ -210,3 +255,55 @@ GPS_SANITY_THRESHOLD = 30.0    # maximum allowed discrepancy between GPS and DVL
 OPENSET_PARAMS_PATH = "openset_params.pkl"
 OPENSET_THRESHOLD = 15.00      # Mahalanobis distance threshold (tuned on validation split)
 OPENSET_DETECTOR_ENABLED = True
+
+
+def validate_comms_config():
+    """Validate communication and time-unit configuration invariants."""
+    bool_flags = (
+        "LEGACY_COMMS_MODE",
+        "PLP_NORMALIZED_ENABLED",
+        "NEGOTIATION_DELAY_ENABLED",
+        "TX_SERIALIZATION_DELAY_ENABLED",
+        "UNIFORM_RETRIES_ENABLED",
+        "TYPED_INBOX_ENABLED",
+        "MESSAGE_TTL_ENABLED",
+        "TELEMETRY_ENABLED",
+    )
+    for name in bool_flags:
+        if not isinstance(globals()[name], bool):
+            raise ValueError(f"{name} must be a bool, got {type(globals()[name]).__name__}")
+
+    if TIMESTEP_DURATION_MS <= 0:
+        raise ValueError("TIMESTEP_DURATION_MS must be positive")
+    if ACOUSTIC_RANGE <= 0 or SOUND_SPEED <= 0:
+        raise ValueError("ACOUSTIC_RANGE and SOUND_SPEED must be positive")
+    if GRAPH_REBUILD_INTERVAL < 1 or MAX_MESSAGES_PER_LINK < 1:
+        raise ValueError("GRAPH_REBUILD_INTERVAL and MAX_MESSAGES_PER_LINK must be >= 1")
+    if ACOUSTIC_RANGE_DEEP <= 0 or ACOUSTIC_RANGE_SURFACE < ACOUSTIC_RANGE_DEEP:
+        raise ValueError("Require 0 < ACOUSTIC_RANGE_DEEP <= ACOUSTIC_RANGE_SURFACE")
+    if not (0.0 <= THERMOCLINE_PENALTY <= 1.0):
+        raise ValueError("THERMOCLINE_PENALTY must be in [0.0, 1.0]")
+    if not (0.0 < PLP_MIDPOINT_FRACTION < 1.0):
+        raise ValueError("PLP_MIDPOINT_FRACTION must be in (0.0, 1.0)")
+    if not (0.0 < PLP_SLOPE_FRACTION <= 1.0):
+        raise ValueError("PLP_SLOPE_FRACTION must be in (0.0, 1.0]")
+    if PLP_LEGACY_SCALE_M <= 0:
+        raise ValueError("PLP_LEGACY_SCALE_M must be positive")
+    if not (0.0 < PLP_MAX_PROB <= 1.0):
+        raise ValueError("PLP_MAX_PROB must be in (0.0, 1.0]")
+    if MIN_DELIVERY_DELAY_STEPS < 0:
+        raise ValueError("MIN_DELIVERY_DELAY_STEPS must be >= 0")
+    if ACOUSTIC_BITRATE_BPS <= 0 or DEFAULT_MSG_BITS <= 0 or TELEMETRY_MSG_BITS <= 0:
+        raise ValueError("ACOUSTIC_BITRATE_BPS, DEFAULT_MSG_BITS, TELEMETRY_MSG_BITS must be > 0")
+    if COMM_PROCESSING_DELAY_MS < 0 or COMM_JITTER_MS < 0:
+        raise ValueError("COMM_PROCESSING_DELAY_MS and COMM_JITTER_MS must be >= 0")
+    if MESSAGE_MAX_ATTEMPTS < 1:
+        raise ValueError("MESSAGE_MAX_ATTEMPTS must be >= 1")
+    if DEFAULT_MESSAGE_TTL_STEPS < 1 or NEGOTIATION_TTL_STEPS < 1 or TELEMETRY_TTL_STEPS < 1:
+        raise ValueError("Message TTL values must be >= 1")
+    if TELEMETRY_INTERVAL_STEPS < 1 or TELEMETRY_STALENESS_WINDOW < 1:
+        raise ValueError("TELEMETRY_INTERVAL_STEPS and TELEMETRY_STALENESS_WINDOW must be >= 1")
+    return True
+
+
+validate_comms_config()

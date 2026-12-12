@@ -112,7 +112,8 @@ class OceanEnvironment:
     @staticmethod
     def effective_acoustic_range(depth: float) -> float:
         """
-        Interpolate acoustic range: 3000 m at surface → 1800 m at 150 m depth.
+        Linearly interpolate acoustic range from config.ACOUSTIC_RANGE_SURFACE
+        (600 m at 0 m surface) to config.ACOUSTIC_RANGE_DEEP (400 m at 150 m depth).
         """
         t = min(depth / 150.0, 1.0)
         return config.ACOUSTIC_RANGE_SURFACE * (1.0 - t) + config.ACOUSTIC_RANGE_DEEP * t

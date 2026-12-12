@@ -268,7 +268,10 @@ class MieleConsensus:
                     )
 
             # Deliver messages
-            delivered = comms_mesh.deliver_messages(current_timestep)
+            if getattr(config, "TYPED_INBOX_ENABLED", False):
+                delivered = comms_mesh.deliver_messages(current_timestep, message_types=("auction",))
+            else:
+                delivered = comms_mesh.deliver_messages(current_timestep)
 
             # 3. Consensus Phase: Update local prices based on received messages
             any_price_updated = False
@@ -449,7 +452,10 @@ class MieleConsensus:
                         amv.amv_id, neighbor_id, payload, current_timestep,
                     )
 
-            delivered = comms_mesh.deliver_messages(current_timestep)
+            if getattr(config, "TYPED_INBOX_ENABLED", False):
+                delivered = comms_mesh.deliver_messages(current_timestep, message_types=("edmc",))
+            else:
+                delivered = comms_mesh.deliver_messages(current_timestep)
 
             # Update: mb_l_i = max over neighbors of mb_{l-1}_j
             for amv in amvs:

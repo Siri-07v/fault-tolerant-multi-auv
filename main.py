@@ -74,6 +74,73 @@ def _build_csv_pool():
     return pool
 
 
+def _ingest_telemetry_for_step(comms, amvs, amv_by_id, timestep, counters):
+    """Deliver ready telemetry envelopes from CommsMesh into receiver AMV caches."""
+    delivered_tel = comms.deliver_envelopes(timestep, message_types=("telemetry",))
+    for rid, env_list in delivered_tel.items():
+        recv_amv = amv_by_id.get(rid)
+        if recv_amv is None:
+            continue
+        for env in env_list:
+            res = recv_amv.receive_telemetry(
+                env.payload, received_timestep=timestep, message_id=env.message_id
+            )
+            reason = res.get("reason")
+            if reason == "duplicate":
+                counters["duplicates"] += 1
+            elif reason == "out_of_order":
+                counters["out_of_order"] += 1
+            elif reason == "invalid":
+                counters["invalid"] += 1
+            elif reason == "stale":
+                counters["stale_rejected"] += 1
+    for amv in amvs:
+        amv.refresh_telemetry_staleness(timestep)
+
+
+def _broadcast_telemetry_for_step(comms, amvs, timestep, counters):
+    """Broadcast local telemetry snapshots from active AMVs via CommsMesh."""
+    interval = max(1, int(getattr(config, "TELEMETRY_INTERVAL_STEPS", 1)))
+    if timestep % interval != 0:
+        return
+    for amv in amvs:
+        if amv.energy <= 0.0:
+            continue
+        snapshot = amv.generate_telemetry(timestep)
+        counters["generated"] += 1
+        for neighbor_id in list(comms.graph.neighbors(amv.amv_id)):
+            comms.send_message(
+                amv.amv_id,
+                neighbor_id,
+                snapshot,
+                timestep,
+                message_type="telemetry",
+            )
+
+
+def _record_telemetry_observability(amvs, timestep, age_samples, stale_ratio_series):
+    """Sample cached telemetry ages and stale/missing neighbour ratio for step `timestep`."""
+    all_ids = [a.amv_id for a in amvs]
+    live_amvs = [a for a in amvs if a.energy > 0.0]
+    if not live_amvs or len(all_ids) < 2:
+        return
+    stale_or_missing = 0
+    total_pairs = 0
+    for receiver in live_amvs:
+        receiver.refresh_telemetry_staleness(timestep)
+        for peer_id in all_ids:
+            if peer_id == receiver.amv_id:
+                continue
+            total_pairs += 1
+            entry = receiver.neighbor_telemetry.get(peer_id)
+            if entry is not None:
+                age_samples.append(entry["age"])
+            if receiver.is_neighbor_telemetry_stale(peer_id, current_timestep=timestep):
+                stale_or_missing += 1
+    if total_pairs > 0:
+        stale_ratio_series.append(stale_or_missing / total_pairs)
+
+
 def main():
     if config.FIXED_SEED is not None:
         seed = config.FIXED_SEED
@@ -266,6 +333,19 @@ def main():
     stress_fired = False
     comm_blackout_active = False
     unknown_fault_log = []
+
+    # ── Decentralized telemetry observability state ─────────────────────────
+    amv_by_id = {a.amv_id: a for a in amvs}
+    telemetry_counts = {
+        "generated": 0,
+        "duplicates": 0,
+        "out_of_order": 0,
+        "invalid": 0,
+        "stale_rejected": 0,
+    }
+    telemetry_age_samples = []
+    telemetry_stale_ratio_series = []
+
         # ── Simulation loop ─────────────────────────────────────────────────────
     print(f"\n{'='*60}")
     print(f"Running simulation for {config.SIMULATION_TIMESTEPS} timesteps...")
@@ -278,7 +358,10 @@ def main():
             amv._current_timestep = t
 
         # Process delivered messages at start of step (strictly comms-gated deconfliction & recovery)
-        delivered_messages = comms.deliver_messages(t)
+        if getattr(config, "TYPED_INBOX_ENABLED", False):
+            delivered_messages = comms.deliver_messages(t, message_types=("outbid", "deadlock_alert"))
+        else:
+            delivered_messages = comms.deliver_messages(t)
         
         # Gossip-style retransmission of pending deadlock alerts
         if config.ALLOCATOR_MODE == "auction":
@@ -465,8 +548,14 @@ def main():
                 amv.enter_patrol(all_tasks=tasks, reason="forced_patrol_idle_timeout", timestep=t)
                 amv_idle_counter[amv.amv_id] = 0
 
-        # 5 — Deliver queued messages
-        comms.deliver_messages(t)
+        # 5 — Deliver queued messages / typed telemetry ingestion
+        if getattr(config, "TELEMETRY_ENABLED", False):
+            _ingest_telemetry_for_step(comms, amvs, amv_by_id, t, telemetry_counts)
+        elif getattr(config, "TYPED_INBOX_ENABLED", False):
+            # Typed inbox enabled without telemetry: preserve ready messages for consumers
+            pass
+        else:
+            comms.deliver_messages(t)
 
         # 6 — Every FAULT_UPDATE_INTERVAL: fault detection, availability, graph rebuild
         if t % config.FAULT_UPDATE_INTERVAL == 0:
@@ -911,6 +1000,12 @@ def main():
                 float(getattr(amv, "observed_speed", amv.speed))
             ))
 
+        # 12d — Broadcast & ingest acoustic neighbor telemetry (Step 2B-3)
+        if getattr(config, "TELEMETRY_ENABLED", False):
+            _broadcast_telemetry_for_step(comms, amvs, t, telemetry_counts)
+            _ingest_telemetry_for_step(comms, amvs, amv_by_id, t, telemetry_counts)
+            _record_telemetry_observability(amvs, t, telemetry_age_samples, telemetry_stale_ratio_series)
+
         # 13 — Physics logging
         for amv in amvs:
             physics_log[amv.amv_id].append({
@@ -1034,6 +1129,10 @@ def main():
             deadlock_count = len(consensus.deadlock_log)
             live_viz.update(t, amvs, tasks, comms, consensus.mt, deadlock_count)
 
+        # Promote any due step-t arrivals into receiver inbox in typed mode
+        if getattr(config, "TYPED_INBOX_ENABLED", False):
+            comms.advance_queue(t)
+
         # ── Early stop when all real tasks complete ───────────────────────────
         real_tasks = [tk for tk in tasks if not tk.is_dummy]
         if all(tk.status == 'completed' for tk in real_tasks):
@@ -1041,7 +1140,8 @@ def main():
             print(f"  Stopping simulation early.")
             break
 
-        # Progress
+        # Progress & queue-depth safeguard
+        comms.record_queue_sample(t)
         if t % 50 == 0:
             print(f"  t={t:3d}  tasks_done={tasks_completed_so_far}/{config.N_TASKS}  "
                   f"mt={consensus.mt}  reallocs={realloc_events_this_step}  "
@@ -1306,6 +1406,30 @@ def main():
             json.dump(telemetry_log, f, indent=2)
         print(f"Saved telemetry log to {config.TELEMETRY_LOG_PATH}")
 
+    tel_enabled = bool(getattr(config, "TELEMETRY_ENABLED", False))
+    tel_metrics = comms.get_telemetry_metrics()
+    tel_metrics.update({
+        "enabled": tel_enabled,
+        "generated": int(telemetry_counts["generated"]),
+        "rx_duplicates": int(telemetry_counts["duplicates"]),
+        "rx_out_of_order": int(telemetry_counts["out_of_order"]),
+        "rx_invalid": int(telemetry_counts["invalid"]),
+        "rx_stale_rejected": int(telemetry_counts["stale_rejected"]),
+        "avg_telemetry_age": (
+            float(np.mean(telemetry_age_samples))
+            if (tel_enabled and telemetry_age_samples)
+            else None
+        ),
+        "stale_neighbour_ratio": (
+            float(np.mean(telemetry_stale_ratio_series))
+            if (tel_enabled and telemetry_stale_ratio_series)
+            else None
+        ),
+    })
+
+    transport_stats = comms.get_transport_stats()
+    comm_report = sim_metrics.compute_communication_report(transport_stats, telemetry_metrics=tel_metrics)
+
     results = {
         "log_df": log_df,
         "tasks": tasks,
@@ -1330,6 +1454,8 @@ def main():
         "telemetry_log": telemetry_log,
         "deadlock_timeout_fires": deadlock_timeout_fires,
         "amvs": amvs,
+        "telemetry_metrics": tel_metrics,
+        "communication_metrics": comm_report,
     }
 
     # ── Archive run results for dashboard ────────────────────────────────────
