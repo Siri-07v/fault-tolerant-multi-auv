@@ -87,19 +87,22 @@ def main():
     print(f"Device: {device}")
 
     # ── Load trained model & scaler ─────────────────────────────────────────
-    if not os.path.exists(config.MODEL_PATH):
-        print(f"ERROR: Model checkpoint not found at {config.MODEL_PATH}")
+    use_taas_model = getattr(config, "USE_TAAS_MODEL", False)
+    model_path = config.TAAS_MODEL_PATH if use_taas_model else config.MODEL_PATH
+    scaler_path = config.TAAS_SCALER_PATH if use_taas_model else config.SCALER_PATH
+    if not os.path.exists(model_path):
+        print(f"ERROR: Model checkpoint not found at {model_path}")
         print("Run  python train.py  first.")
         sys.exit(1)
-    if not os.path.exists(config.SCALER_PATH):
-        print(f"ERROR: Scaler not found at {config.SCALER_PATH}")
+    if not os.path.exists(scaler_path):
+        print(f"ERROR: Scaler not found at {scaler_path}")
         sys.exit(1)
 
     classifier = FaultClassifier().to(device)
-    classifier.load_state_dict(torch.load(config.MODEL_PATH, map_location=device))
+    classifier.load_state_dict(torch.load(model_path, map_location=device))
     classifier.eval()
 
-    with open(config.SCALER_PATH, "rb") as f:
+    with open(scaler_path, "rb") as f:
         scaler = pickle.load(f)
 
     openset_detector = None
@@ -471,9 +474,11 @@ def main():
                 if config.STRESS_SCENARIO == 'mass_fault' and t >= config.STRESS_START_TIMESTEP and amv.amv_id in (0, 1, 2):
                     amv.fault_state = 'actuator_degraded_severe'
                     amv.compute_availability()
+                    amv.infer_fault_window(classifier, scaler, device)
                 elif config.STRESS_SCENARIO == 'serving_fault_injection' and stress_fired and amv.amv_id == getattr(config, "SERVING_FAULT_AMV", 0):
                     # Maintain injected fault state
                     amv.compute_availability()
+                    amv.infer_fault_window(classifier, scaler, device)
                 else:
                     amv.update_fault_state(classifier, scaler, device)
 
@@ -486,16 +491,12 @@ def main():
                     print(f"  [MISCLASSIFY] t={t} AMV{amv.amv_id} "
                           f"true=actuator_degraded_severe → overridden to normal")
 
-                # ── CNN Inference & Open-Set Mahalanobis Detection ─────────
+                # ── Reuse Single-Pass CNN Inference & Open-Set Detection ───
                 if len(amv.sensor_buffer) >= config.WINDOW_SIZE:
-                    _window = np.array(list(amv.sensor_buffer), dtype=np.float32)
-                    _window = (_window - scaler["mean"]) / scaler["std"]
-                    _x = torch.from_numpy(_window).permute(1, 0).unsqueeze(0).to(device)
-                    with torch.no_grad():
-                        _logits = classifier(_x)
-                        _probs = torch.softmax(_logits, dim=1).squeeze().detach().cpu().numpy()
-                        _feats = classifier.extract_features(_x).squeeze().detach().cpu().numpy()
-                    amv._last_fault_probs = _probs
+                    _probs = getattr(amv, "_last_fault_probs", None)
+                    _feats = getattr(amv, "_last_fault_features", None)
+                    if _probs is None or _feats is None:
+                        _probs, _feats = amv.infer_fault_window(classifier, scaler, device)
 
                     # Compute Mahalanobis distance if openset detector is active
                     if openset_detector is not None:

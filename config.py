@@ -6,8 +6,19 @@ import os
 
 # ─── Dataset ───────────────────────────────────────────────────────────────────
 DATASET_PATH = os.path.join("Dataset", "Dataset", "train")
+DATASET_TEST_PATH = os.path.join("Dataset", "Dataset", "test")
 SCALER_PATH = "scaler.pkl"
 MODEL_PATH = "fault_classifier_best.pt"
+
+# ─── TAAS Corrected ML Pipeline Artifacts (preserve SmartCom files untouched) ──
+ML_SPLIT_MODE = "recording"     # "recording" (leakage-free) | "window_legacy"
+ML_SPLIT_SEED = 42
+TAAS_ARTIFACTS_DIR = os.path.join("artifacts", "taas")
+TAAS_SCALER_PATH = os.path.join(TAAS_ARTIFACTS_DIR, "scaler_taas.pkl")
+TAAS_MODEL_PATH = os.path.join(TAAS_ARTIFACTS_DIR, "fault_classifier_taas.pt")
+TAAS_SPLIT_METADATA_PATH = os.path.join(TAAS_ARTIFACTS_DIR, "split_metadata.json")
+TAAS_EVAL_LOG_PATH = os.path.join(TAAS_ARTIFACTS_DIR, "cnn_eval_log.json")
+USE_TAAS_MODEL = False          # Keep False until Stage 2F refits open-set params on TAAS CNN
 
 FAULT_LABEL_MAP = {
     "Normal": ("normal", 0),

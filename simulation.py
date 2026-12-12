@@ -289,27 +289,39 @@ class AMV:
 
     # ── Fault detection ─────────────────────────────────────────────────────
 
-    def update_fault_state(self, classifier, scaler, device=None):
-        """Run classifier inference + depth-coupled fault escalation."""
+    def infer_fault_window(self, classifier, scaler, device=None):
+        """
+        Run a single 1D-CNN forward pass on the current sensor window,
+        caching both softmax probabilities and 128-dim GAP features.
+        Returns (probs, features) or (None, None) if buffer < WINDOW_SIZE.
+        """
         if len(self.sensor_buffer) < config.WINDOW_SIZE:
-            return  # not enough data yet
+            return None, None
 
         if device is None:
             device = torch.device("cpu")
 
         window = np.array(list(self.sensor_buffer), dtype=np.float32)  # (50, 7)
-
-        # Apply z-score scaler
         window = (window - scaler["mean"]) / scaler["std"]
-
-        # Model expects (batch, 7, 50) — channels first
         x = torch.from_numpy(window).permute(1, 0).unsqueeze(0).to(device)  # (1, 7, 50)
 
         classifier.eval()
         with torch.no_grad():
-            logits = classifier(x)
-            pred_idx = logits.argmax(dim=1).item()
+            logits, features = classifier(x, return_features=True)
+            probs = torch.softmax(logits, dim=1).squeeze(0).detach().cpu().numpy()
+            feats = features.squeeze(0).detach().cpu().numpy()
 
+        self._last_fault_probs = probs
+        self._last_fault_features = feats
+        return probs, feats
+
+    def update_fault_state(self, classifier, scaler, device=None):
+        """Run single-pass classifier inference + depth-coupled fault escalation."""
+        probs, feats = self.infer_fault_window(classifier, scaler, device)
+        if probs is None:
+            return None, None  # not enough data yet
+
+        pred_idx = int(np.argmax(probs))
         self.fault_state = config.INDEX_TO_LABEL[pred_idx]
 
         # Depth-coupled fault escalation
@@ -330,6 +342,8 @@ class AMV:
             self.declared_fault_state = "normal"
         else:
             self.declared_fault_state = self.fault_state
+
+        return probs, feats
 
     # ── Dynamic CSV switching (R4F4) ─────────────────────────────────────────
 

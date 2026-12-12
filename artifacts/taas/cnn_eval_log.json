@@ -1,0 +1,290 @@
+{
+  "seed": 42,
+  "split_mode": "recording",
+  "hyperparameters": {
+    "batch_size": 64,
+    "learning_rate": 0.001,
+    "max_epochs": 100,
+    "early_stopping_patience": 10,
+    "lr_scheduler_patience": 5,
+    "window_size": 50,
+    "stride": 10,
+    "best_epoch": 6,
+    "total_epochs_run": 16,
+    "best_val_loss": 0.5144157903688448
+  },
+  "checkpoint_path": "artifacts\\taas\\fault_classifier_taas.pt",
+  "scaler_path": "artifacts\\taas\\scaler_taas.pkl",
+  "split_metadata_path": "artifacts\\taas\\split_metadata.json",
+  "official_test_recordings_count": 245,
+  "official_test_class_distribution": {
+    "normal": 560,
+    "load_fault": 810,
+    "sensor_failure": 795,
+    "actuator_degraded_severe": 750,
+    "actuator_degraded_mild": 779
+  },
+  "evaluations": {
+    "validation": {
+      "accuracy": 0.8216216216216217,
+      "correct": 1824,
+      "total": 2220,
+      "classification_report": {
+        "normal": {
+          "precision": 0.8260869565217391,
+          "recall": 0.8685714285714285,
+          "f1-score": 0.8467966573816157,
+          "support": 350.0
+        },
+        "load_fault": {
+          "precision": 0.9412955465587044,
+          "recall": 0.96875,
+          "f1-score": 0.9548254620123203,
+          "support": 480.0
+        },
+        "sensor_failure": {
+          "precision": 0.7693836978131213,
+          "recall": 0.80625,
+          "f1-score": 0.7873855544252288,
+          "support": 480.0
+        },
+        "actuator_degraded_severe": {
+          "precision": 0.837471783295711,
+          "recall": 0.8337078651685393,
+          "f1-score": 0.8355855855855857,
+          "support": 445.0
+        },
+        "actuator_degraded_mild": {
+          "precision": 0.720873786407767,
+          "recall": 0.6387096774193548,
+          "f1-score": 0.677309007981756,
+          "support": 465.0
+        },
+        "accuracy": 0.8216216216216217,
+        "macro avg": {
+          "precision": 0.8190223541194086,
+          "recall": 0.8231977942318647,
+          "f1-score": 0.8203804534773014,
+          "support": 2220.0
+        },
+        "weighted avg": {
+          "precision": 0.8189809578050848,
+          "recall": 0.8216216216216217,
+          "f1-score": 0.81956053705887,
+          "support": 2220.0
+        }
+      },
+      "confusion_matrix": [
+        [
+          304,
+          3,
+          26,
+          4,
+          13
+        ],
+        [
+          5,
+          465,
+          7,
+          2,
+          1
+        ],
+        [
+          7,
+          12,
+          387,
+          10,
+          64
+        ],
+        [
+          22,
+          12,
+          3,
+          371,
+          37
+        ],
+        [
+          30,
+          2,
+          80,
+          56,
+          297
+        ]
+      ]
+    },
+    "internal_recording_test": {
+      "accuracy": 0.7836863452005408,
+      "correct": 1739,
+      "total": 2219,
+      "classification_report": {
+        "normal": {
+          "precision": 0.6971153846153846,
+          "recall": 0.8787878787878788,
+          "f1-score": 0.777479892761394,
+          "support": 330.0
+        },
+        "load_fault": {
+          "precision": 0.9311827956989247,
+          "recall": 0.9020833333333333,
+          "f1-score": 0.9164021164021164,
+          "support": 480.0
+        },
+        "sensor_failure": {
+          "precision": 0.7688984881209503,
+          "recall": 0.7416666666666667,
+          "f1-score": 0.7550371155885471,
+          "support": 480.0
+        },
+        "actuator_degraded_severe": {
+          "precision": 0.7805907172995781,
+          "recall": 0.8222222222222222,
+          "f1-score": 0.8008658008658008,
+          "support": 450.0
+        },
+        "actuator_degraded_mild": {
+          "precision": 0.7231920199501247,
+          "recall": 0.605427974947808,
+          "f1-score": 0.6590909090909092,
+          "support": 479.0
+        },
+        "accuracy": 0.7836863452005408,
+        "macro avg": {
+          "precision": 0.7801958811369925,
+          "recall": 0.7900376151915818,
+          "f1-score": 0.7817751669417535,
+          "support": 2219.0
+        },
+        "weighted avg": {
+          "precision": 0.7858323089218282,
+          "recall": 0.7836863452005408,
+          "f1-score": 0.7818627092433234,
+          "support": 2219.0
+        }
+      },
+      "confusion_matrix": [
+        [
+          290,
+          2,
+          8,
+          20,
+          10
+        ],
+        [
+          23,
+          433,
+          19,
+          5,
+          0
+        ],
+        [
+          25,
+          11,
+          356,
+          16,
+          72
+        ],
+        [
+          38,
+          9,
+          4,
+          370,
+          29
+        ],
+        [
+          40,
+          10,
+          76,
+          63,
+          290
+        ]
+      ]
+    },
+    "official_held_out_test": {
+      "accuracy": 0.8132106118029236,
+      "correct": 3004,
+      "total": 3694,
+      "classification_report": {
+        "normal": {
+          "precision": 0.7709677419354839,
+          "recall": 0.8535714285714285,
+          "f1-score": 0.8101694915254236,
+          "support": 560.0
+        },
+        "load_fault": {
+          "precision": 0.9260651629072681,
+          "recall": 0.9123456790123456,
+          "f1-score": 0.9191542288557214,
+          "support": 810.0
+        },
+        "sensor_failure": {
+          "precision": 0.7715269804822044,
+          "recall": 0.8452830188679246,
+          "f1-score": 0.8067226890756303,
+          "support": 795.0
+        },
+        "actuator_degraded_severe": {
+          "precision": 0.8201342281879195,
+          "recall": 0.8146666666666667,
+          "f1-score": 0.817391304347826,
+          "support": 750.0
+        },
+        "actuator_degraded_mild": {
+          "precision": 0.7636363636363637,
+          "recall": 0.6469833119383825,
+          "f1-score": 0.7004864489228632,
+          "support": 779.0
+        },
+        "accuracy": 0.8132106118029236,
+        "macro avg": {
+          "precision": 0.8104660954298479,
+          "recall": 0.8145700210113496,
+          "f1-score": 0.8107848325454927,
+          "support": 3694.0
+        },
+        "weighted avg": {
+          "precision": 0.8135333149257654,
+          "recall": 0.8132106118029236,
+          "f1-score": 0.8116612886882181,
+          "support": 3694.0
+        }
+      },
+      "confusion_matrix": [
+        [
+          478,
+          12,
+          38,
+          17,
+          15
+        ],
+        [
+          33,
+          739,
+          28,
+          3,
+          7
+        ],
+        [
+          23,
+          12,
+          672,
+          15,
+          73
+        ],
+        [
+          48,
+          15,
+          15,
+          611,
+          61
+        ],
+        [
+          38,
+          20,
+          118,
+          99,
+          504
+        ]
+      ]
+    }
+  }
+}
