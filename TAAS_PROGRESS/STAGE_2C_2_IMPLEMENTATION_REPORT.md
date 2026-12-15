@@ -1,8 +1,8 @@
 # STAGE 2C-2 IMPLEMENTATION REPORT: NEIGHBOR REACHABILITY MONITORING
 
-**Branch:** `TAAS` (above Stage 2C-1 commit `aa9065dac574aa796da198136d82e0f970c82f5d`)  
-**Design Baseline:** [STAGE_2C_2_AUDIT_AND_DESIGN.md](STAGE_2C_2_AUDIT_AND_DESIGN.md)  
-**SmartCom / Stage 2B Preservation:** `main` (`f7f4b94d4920af73d39443293273c22ae5fef2d5`), `origin/main` (`cefcc6a334db62f0d76678af076db233bcebe158`), `comms.py`, Stage 2A ML artifacts, and existing Stage 2C-1 implementation untouched. No commits or pushes performed.
+- **Branch:** `TAAS` (`4ecfe94e3e7ba0e3d90bf6ee7b4a9590d46762c0`, test-hardened Stage 2C-2 commit above Stage 2C-1 commit `aa9065dac574aa796da198136d82e0f970c82f5d`; not pushed, `origin/TAAS` remains at `684d406ead6d7eb7d003e266cd7380469d0c4684`)
+- **Design Baseline:** [STAGE_2C_2_AUDIT_AND_DESIGN.md](STAGE_2C_2_AUDIT_AND_DESIGN.md)
+- **SmartCom / Stage 2B Preservation:** `main` (`f7f4b94d4920af73d39443293273c22ae5fef2d5`), `origin/main` (`cefcc6a334db62f0d76678af076db233bcebe158`), `comms.py`, Stage 2A ML artifacts, and existing Stage 2C-1 implementation untouched. No commits pushed.
 
 ---
 
@@ -13,7 +13,7 @@
 | `config.py` | Modified | `+108` | Added `NEIGHBOR_REACHABILITY_ENABLED = False`, 7 numeric Stage 2C-2 defaults (`8, 18, 3, 4, 0.20, 0.55, 12`), `_compute_ocean_1hop_delay_bound()`, and two-tier Stage 2C-2 validation in `validate_stage2c_config()` without altering Stage 2C-1 or Stage 2B defaults. |
 | `simulation.py` | Modified | `+270 / -3` | Added `NeighborReachabilityRecord` (with `.clone()`), AMV local reachability state fields, extended `receive_telemetry()` with defense-in-depth `expires_at`/`checksum_valid` and monotonic reachability watermark guards, and implemented `on_valid_telemetry_liveness()`, `step_reachability_monitor()`, `_update_local_connectivity_state()`, `is_locally_partitioned()`, `is_locally_isolated()`, and clone-safe read accessors. |
 | `main.py` | Modified | `+18 / -2` | Propagated `env.expires_at` in `_ingest_telemetry_for_step()`, called `config.validate_stage2c_config()` at `main()` startup when Stage 2C flags are active, and invoked `amv.step_reachability_monitor(t)` strictly once per timestep `t` at Step 12e after all step-`t` telemetry deliveries. |
-| `tests/test_stage2c_reachability.py` | Created | New file (28 test cases) | Implemented Scenarios 1–21 (including 12b, Scenarios A–D, Tier A/B config validation, execution-order spy, non-interference parity, and oracle/sibling isolation traps). |
+| `tests/test_stage2c_reachability.py` | Created | New file (37 test cases, 1,015 lines) | Implemented Scenarios 1–21 (including 12b, Scenarios A–D), Tier A/B & TTL config boundary validation, same-timestep recovery-boundary verification, `I=5` phase alignment, execution-order spy, non-interference parity, and oracle/sibling isolation traps. |
 | `TAAS_PROGRESS/STAGE_2C_2_IMPLEMENTATION_REPORT.md` | Created | New doc | This Stage 2C-2 implementation & validation report. |
 
 ---
@@ -68,16 +68,31 @@ For each timestep `t`:
 
 ## 6. Verification & Complete Test Results
 
-All test suites were executed cleanly after final code and test edits:
+All final verification suites ran cleanly against the committed test-hardened Stage 2C-2 implementation (`4ecfe94e3e7ba0e3d90bf6ee7b4a9590d46762c0`) with zero source or config modifications after hardening:
 
-1. **Stage 2C-2 Suite (`tests/test_stage2c_reachability.py`):** **28 / 28 passed** (Scenarios 1–21 including 12b, Scenarios A–D, Tier A/B validation, `I=5` phase alignment, standalone bit-for-bit parity, legacy mode, execution-order spy, and oracle/sibling trap).
-2. **Stage 2C-1 Regression (`tests/test_stage2c_foundation.py`):** **34 / 34 passed** (`62 passed` combined with Stage 2C-2 in 16.81 s).
-3. **`tests/` Complete Test Directory (`pytest -v tests/`):** **141 / 141 passed** in 45.28 s covering:
-   - Stage 2A ML split & single-pass inference (`tests/test_ml_split.py`: 7 passed)
-   - Stage 2B comms config, model, metrics, and telemetry pipeline (`tests/test_comms_config.py`, `test_comms_model.py`, `test_comms_metrics.py`, `test_telemetry_pipeline.py`: 72 passed)
-   - Stage 2C-1 (`tests/test_stage2c_foundation.py`: 34 passed)
-   - Stage 2C-2 (`tests/test_stage2c_reachability.py`: 28 passed)
-4. **Full Repository Discovery (`pytest -v`):** **145 passed, 1 pre-existing setup error in `scratch/test_thresholds.py::test_threshold`** (a non-pytest helper function `def test_threshold(thresh):` in `scratch/` lacking a pytest fixture). Notably, `run_adversarial_test.py::test_regression`, `run_adversarial_test.py::test_byzantine`, `scratch/test_gps_threshold_100.py::test`, and `scratch/test_trust_fsm_states.py::test_trust_score_across_states` all **PASSED**. Tracked runtime artifacts dirtied by `pytest` (`byz_simulation_run.log`, `__pycache__/*.pyc`, `security/__pycache__/trust.cpython-312.pyc`) were restored cleanly with `git checkout --`.
+### Final Test Counts & Commands
+
+1. **Stage 2C-2 Suite (`pytest -v tests/test_stage2c_reachability.py`):** **37 / 37 passed** in `25.20 s` (original 28 core Scenarios 1–21, 12b, Scenarios A–D, `I=5` phase alignment, standalone bit-for-bit parity, execution-order spy, and oracle/sibling trap, plus 9 test-hardening parameterized/boundary cases).
+2. **Combined Targeted Regression Suite (`pytest -v tests/ run_adversarial_test.py`):** **152 / 152 passed** in `58.00 s`, composed of:
+   - Stage 2C-2 reachability tests (`tests/test_stage2c_reachability.py`): **37 passed**
+   - Stage 2C-1 foundation tests (`tests/test_stage2c_foundation.py`): **34 passed**
+   - Stage 2A ML split & single-pass inference (`tests/test_ml_split.py`): **7 passed**
+   - Stage 2B communication config, model, metrics, and telemetry pipeline (`tests/test_comms_config.py`, `tests/test_comms_metrics.py`, `tests/test_comms_model.py`, `tests/test_telemetry_pipeline.py`): **72 passed**
+   - Adversarial and Byzantine tests (`run_adversarial_test.py::test_regression`, `run_adversarial_test.py::test_byzantine`): **2 passed**
+
+### Additional Hardening Coverage Added (`4ecfe94`)
+
+- **Tier A standalone reachability configuration validation (`test_tier_a_standalone_reachability_validation_rejects_invalid`):** Confirmed `validate_stage2c_config()` raises explicit `ValueError` exceptions for `LINK_QUALITY_EWMA_ALPHA = 0.0`, negative `REACHABILITY_MIN_RESIDENCE_STEPS` (`-1`), and non-boolean `NEIGHBOR_REACHABILITY_ENABLED` values (`"true"`, `1`).
+- **Tier B minimum-residence vs. `SUSPECT` threshold (`test_tier_b_rejects_min_residence_exceeding_suspect`):** Confirmed rejection when `NEIGHBOR_REACHABILITY_ENABLED=True` and `REACHABILITY_MIN_RESIDENCE_STEPS > REACHABILITY_SUSPECT_STEPS`.
+- **Tier B TTL boundary (`test_tier_b_ttl_boundary_validation`, `test_tier_b_ttl_boundary_accepts_valid_config`):** Confirmed rejection when `MESSAGE_TTL_ENABLED=True` and `REACHABILITY_UNREACHABLE_STEPS <= TELEMETRY_TTL_STEPS`, and acceptance when `REACHABILITY_UNREACHABLE_STEPS > TELEMETRY_TTL_STEPS`.
+- **Same-timestep recovery boundary (`test_same_timestep_recovery_boundary_at_streak_threshold`):** Confirmed that when a neighbor in `SUSPECT` meets the EWMA recovery threshold and minimum 3-step residence, delivering two contiguous valid messages (`N` and `N+1`) within the same timestep updates `last_seq_num` and `last_msg_received_timestep` but increments `consecutive_recent_receipts` at most once (verified both from `2 -> 3` below threshold `4` and from `3 -> 4` under `REACHABILITY_RECOVERY_STREAK = 5`), keeping the neighbor `SUSPECT` during that timestep and transitioning to `REACHABLE` only upon receipt of the next contiguous message (`N+2`) in the subsequent timestep.
+
+### Artifact Hygiene & Repository State
+
+- Tracked runtime artifacts dirtied by `pytest` (`byz_simulation_run.log` and 12 tracked `__pycache__/*.pyc` files) were selectively restored using `git checkout --`.
+- Commit `4ecfe94e3e7ba0e3d90bf6ee7b4a9590d46762c0` left the working tree with zero modified tracked files.
+- The seven existing Stage 2C design/audit Markdown documents (`STAGE_2C_AUDIT_REPORT.md`, `STAGE_2C_DESIGN_REVIEW.md`, `STAGE_2C_FINAL_DESIGN.md`, `STAGE_2C_IMPLEMENTATION_APPROVAL.md`, `STAGE_2C_FINAL_APPROVAL.md`, `STAGE_2C_FINAL_APPROVAL_V2.md`, `STAGE_2C_2_AUDIT_AND_DESIGN.md`) remain untracked in `TAAS_PROGRESS/`.
+- *Scope note on unfiltered root discovery:* During earlier initial Stage 2C-2 verification, running unfiltered root `pytest -v` also hit 1 pre-existing fixture-setup error in `scratch/test_thresholds.py::test_threshold` (a non-pytest helper lacking a fixture); post-hardening verification executed `tests/` and `run_adversarial_test.py` directly.
 
 ### Distinction: Implemented & Tested vs. Inferred Behavior
 
