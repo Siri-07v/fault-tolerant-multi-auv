@@ -256,6 +256,114 @@ OPENSET_PARAMS_PATH = "openset_params.pkl"
 OPENSET_THRESHOLD = 15.00      # Mahalanobis distance threshold (tuned on validation split)
 OPENSET_DETECTOR_ENABLED = True
 
+# ─── Stage 2C: Partition-Aware Decentralized Coordination (opt-in, defaults False) ──
+DECENTRALIZED_COORD_ENABLED = False  # Master opt-in for decentralized decision path
+LOCAL_TASK_STATE_ENABLED = False     # Opt-in to initialize per-AMV local task knowledge
+PARTITION_AWARE_ENABLED = False      # Opt-in for partition detection & reachability view
+STATE_SYNC_ENABLED = False           # Opt-in for multi-hop state_sync reconciliation
+
+# Lease, EDMC epoch, bounded recovery, sync & baseline tuning constants
+CLAIM_LEASE_TTL = 40                 # Timesteps before an unrenewed claim expires
+LEASE_RENEWAL_INTERVAL = 15          # Timesteps between claim lease renewals in Reaching
+SERVING_HARD_TIMEOUT = 30            # Hard timeout for Serving tasks (TASK_DWELL_TIME + 22)
+EDMC_REBROADCAST_INTERVAL = 3        # Fixed interval (steps) between EDMC re-floods
+EDMC_REBROADCAST_ATTEMPTS = 2        # Max flood transmissions per update per hop
+EDMC_MIN_EPOCH_INTERVAL = 3          # Minimum steps between self-initiated epoch advances
+DEADLOCK_AVAIL_HYSTERESIS = 10       # Sustained low-availability steps before deadlock trigger
+DEADLOCK_PROGRESS_WINDOW = 15        # Kinematic stall measurement window (steps)
+DEADLOCK_MIN_PROGRESS_M = 5.0        # Minimum distance reduction over stall window (meters)
+DEADLOCK_ASSIGN_TIMEOUT = 35         # Assignment livelock threshold (> 2 * T_settle_max)
+MAX_RECOVERY_ATTEMPTS = 3            # Per-(amv, task) bounded recovery retry cap (K_rec)
+RECOVERY_BACKOFF_BASE = 10           # Exponential backoff base duration (steps)
+RECOVERY_BACKOFF_MAX = 40            # Exponential backoff cap (steps)
+STATE_SYNC_MAX_BITS = 768            # Bit budget per state_sync envelope
+STATE_SYNC_COOLDOWN = 16             # Cooldown (steps) between per-peer sync triggers
+CBBA_MAX_BUNDLE = 5                  # Bundle cap for baseline CBBA comparisons
+CBBA_KEEPALIVE_INTERVAL = 3          # Keepalive interval (steps) for throttled CBBA
+
+
+def validate_stage2c_config():
+    """Validate Stage 2C feature flags and numeric invariants."""
+    bool_flags = (
+        "DECENTRALIZED_COORD_ENABLED",
+        "LOCAL_TASK_STATE_ENABLED",
+        "PARTITION_AWARE_ENABLED",
+        "STATE_SYNC_ENABLED",
+    )
+    for name in bool_flags:
+        if not isinstance(globals()[name], bool):
+            raise ValueError(f"{name} must be a bool, got {type(globals()[name]).__name__}")
+
+    positive_ints = (
+        "CLAIM_LEASE_TTL",
+        "LEASE_RENEWAL_INTERVAL",
+        "SERVING_HARD_TIMEOUT",
+        "EDMC_REBROADCAST_INTERVAL",
+        "EDMC_REBROADCAST_ATTEMPTS",
+        "EDMC_MIN_EPOCH_INTERVAL",
+        "DEADLOCK_AVAIL_HYSTERESIS",
+        "DEADLOCK_PROGRESS_WINDOW",
+        "DEADLOCK_ASSIGN_TIMEOUT",
+        "MAX_RECOVERY_ATTEMPTS",
+        "RECOVERY_BACKOFF_BASE",
+        "RECOVERY_BACKOFF_MAX",
+        "STATE_SYNC_COOLDOWN",
+        "CBBA_MAX_BUNDLE",
+        "CBBA_KEEPALIVE_INTERVAL",
+    )
+    for name in positive_ints:
+        val = globals()[name]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(f"{name} must be an int >= 1, got {val!r}")
+
+    if LEASE_RENEWAL_INTERVAL >= CLAIM_LEASE_TTL:
+        raise ValueError(
+            f"LEASE_RENEWAL_INTERVAL ({LEASE_RENEWAL_INTERVAL}) must be strictly less than "
+            f"CLAIM_LEASE_TTL ({CLAIM_LEASE_TTL})"
+        )
+    if SERVING_HARD_TIMEOUT <= TASK_DWELL_TIME:
+        raise ValueError("SERVING_HARD_TIMEOUT must exceed TASK_DWELL_TIME")
+    if RECOVERY_BACKOFF_MAX < RECOVERY_BACKOFF_BASE:
+        raise ValueError("RECOVERY_BACKOFF_MAX must be >= RECOVERY_BACKOFF_BASE")
+    if isinstance(DEADLOCK_MIN_PROGRESS_M, bool) or not isinstance(DEADLOCK_MIN_PROGRESS_M, (int, float)) or DEADLOCK_MIN_PROGRESS_M <= 0:
+        raise ValueError("DEADLOCK_MIN_PROGRESS_M must be positive")
+    if isinstance(STATE_SYNC_MAX_BITS, bool) or not isinstance(STATE_SYNC_MAX_BITS, int) or STATE_SYNC_MAX_BITS < 512:
+        raise ValueError("STATE_SYNC_MAX_BITS must be an int >= 512")
+
+    # Stage 2C cross-flag dependency enforcement (never auto-enable prerequisites)
+    if DECENTRALIZED_COORD_ENABLED and not LOCAL_TASK_STATE_ENABLED:
+        raise ValueError("DECENTRALIZED_COORD_ENABLED=True requires LOCAL_TASK_STATE_ENABLED=True")
+    if PARTITION_AWARE_ENABLED:
+        missing = [
+            flag for flag in (
+                "DECENTRALIZED_COORD_ENABLED",
+                "LOCAL_TASK_STATE_ENABLED",
+                "TELEMETRY_ENABLED",
+                "TYPED_INBOX_ENABLED",
+            )
+            if not globals()[flag]
+        ]
+        if missing:
+            raise ValueError(
+                f"PARTITION_AWARE_ENABLED=True requires {', '.join(missing)} to be True"
+            )
+    if STATE_SYNC_ENABLED:
+        missing = [
+            flag for flag in (
+                "PARTITION_AWARE_ENABLED",
+                "DECENTRALIZED_COORD_ENABLED",
+                "LOCAL_TASK_STATE_ENABLED",
+                "TELEMETRY_ENABLED",
+                "TYPED_INBOX_ENABLED",
+            )
+            if not globals()[flag]
+        ]
+        if missing:
+            raise ValueError(
+                f"STATE_SYNC_ENABLED=True requires {', '.join(missing)} to be True"
+            )
+    return True
+
 
 def validate_comms_config():
     """Validate communication and time-unit configuration invariants."""
@@ -307,3 +415,4 @@ def validate_comms_config():
 
 
 validate_comms_config()
+validate_stage2c_config()

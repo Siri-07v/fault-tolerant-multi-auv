@@ -20,7 +20,7 @@ import torch
 
 import config
 from model import FaultClassifier
-from simulation import AMV, Task
+from simulation import AMV, Task, build_mission_manifest
 from comms import CommsMesh
 from consensus import MieleConsensus
 from physics import OceanEnvironment
@@ -219,6 +219,12 @@ def main():
                         replay_csv_path=csv_path, ocean_env=ocean_env,
                         csv_pool=csv_pool))
     print(f"Created {len(amvs)} AMVs\n")
+
+    # Stage 2C-1: Opt-in per-AMV independent local task knowledge initialization
+    if getattr(config, "LOCAL_TASK_STATE_ENABLED", False) or getattr(config, "DECENTRALIZED_COORD_ENABLED", False):
+        mission_manifest = build_mission_manifest(tasks)
+        for amv in amvs:
+            amv.init_local_task_knowledge(mission_manifest, n_amvs=config.N_AMVS)
 
     # Save initial positions for before/after plot
     initial_positions = {a.amv_id: a.position.copy() for a in amvs}

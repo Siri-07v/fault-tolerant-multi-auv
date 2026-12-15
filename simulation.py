@@ -8,6 +8,8 @@ import os
 import pickle
 import random
 from collections import deque
+from dataclasses import dataclass, field
+from typing import Optional
 import numpy as np
 import pandas as pd
 import torch
@@ -38,6 +40,124 @@ class Task:
         return (f"Task(id={self.task_id}, pos=({self.position[0]:.0f},{self.position[1]:.0f}), "
                 f"prio={self.priority_weight:.2f}, status={self.status}, "
                 f"wait={self.waiting_time})")
+
+
+# ─── Stage 2C-1: Immutable Mission Manifest & Per-AMV Local Task Knowledge ─────
+
+def normalize_float(val: float) -> float:
+    """Validate finiteness, canonicalize -0.0/+0.0 to 0.0, and round deterministically."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Non-numeric float: {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"Non-finite float rejected: {val!r}")
+    if f == 0.0:
+        return 0.0
+    return round(f, 12)
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    """Immutable mission task specification shared at deployment (t=0)."""
+
+    task_id: int
+    position: tuple
+    priority_weight: float
+    arrival_order: int
+
+    @classmethod
+    def from_task(cls, task: "Task") -> "TaskSpec":
+        """Create an independent immutable TaskSpec from a Task without sharing refs."""
+        pos = task.position
+        return cls(
+            task_id=int(task.task_id),
+            position=(normalize_float(pos[0]), normalize_float(pos[1])),
+            priority_weight=normalize_float(task.priority_weight),
+            arrival_order=int(task.arrival_order),
+        )
+
+
+@dataclass(frozen=True)
+class CompletionEvent:
+    """Immutable task completion proof record for G-Set accumulation."""
+
+    event_id: str
+    completed_by: int
+    completed_at: int
+    quality: str
+    completion_sig: Optional[str] = None
+
+
+@dataclass
+class OwnerSlot:
+    """
+    Single-writer per-(tid, amv_id) ownership/release slot.
+
+    Field semantics:
+      - claimed_at: timestep when the current ownership episode began (preserved
+        across claimed -> serving -> released transitions; defaults to
+        updated_at if released without a prior active slot).
+      - updated_at: timestep of this specific slot state transition.
+    """
+
+    amv_id: int
+    seq: int
+    status: str
+    bid_value: float
+    claimed_at: int
+    lease_expires_at: int
+    serving_started_at: Optional[int] = None
+    remaining_dwell_est: int = 0
+    updated_at: int = 0
+
+    def clone(self) -> "OwnerSlot":
+        return OwnerSlot(
+            amv_id=int(self.amv_id),
+            seq=int(self.seq),
+            status=str(self.status),
+            bid_value=normalize_float(self.bid_value),
+            claimed_at=int(self.claimed_at),
+            lease_expires_at=int(self.lease_expires_at),
+            serving_started_at=None if self.serving_started_at is None else int(self.serving_started_at),
+            remaining_dwell_est=int(self.remaining_dwell_est),
+            updated_at=int(self.updated_at),
+        )
+
+
+@dataclass
+class TaskKnowledge:
+    """Independent per-AMV belief record for a single mission task."""
+
+    tid: int
+    spec: TaskSpec
+    completions: set = field(default_factory=set)
+    claims_by_amv: dict = field(default_factory=dict)
+    fenced_up_to_seq: dict = field(default_factory=dict)
+
+    def clone(self) -> "TaskKnowledge":
+        return TaskKnowledge(
+            tid=int(self.tid),
+            spec=self.spec,
+            completions=set(self.completions),
+            claims_by_amv={
+                int(aid): (slot.clone() if slot is not None else None)
+                for aid, slot in self.claims_by_amv.items()
+            },
+            fenced_up_to_seq={int(aid): int(seq) for aid, seq in self.fenced_up_to_seq.items()},
+        )
+
+
+def build_mission_manifest(tasks) -> tuple:
+    """Build deterministic immutable TaskSpec tuple from real (non-dummy) Tasks."""
+    real_tasks = [t for t in tasks if not getattr(t, "is_dummy", False)]
+    seen_ids = set()
+    for t in real_tasks:
+        tid = int(t.task_id)
+        if tid in seen_ids:
+            raise ValueError(f"Duplicate task_id {tid!r} in mission tasks")
+        seen_ids.add(tid)
+    real_tasks.sort(key=lambda t: int(t.task_id))
+    return tuple(TaskSpec.from_task(t) for t in real_tasks)
 
 
 # ─── AMV ────────────────────────────────────────────────────────────────────────
@@ -104,6 +224,11 @@ class AMV:
         self._telemetry_seq = 0
         self.neighbor_telemetry = {}
         self._seen_telemetry_ids = set()
+
+        # ── Stage 2C-1: Local task knowledge (independent per-AMV belief) ──
+        self.task_specs = {}
+        self.local_task_table = {}
+        self.author_seq = {}
 
     # ── Properties ──────────────────────────────────────────────────────────
 
@@ -812,6 +937,176 @@ class AMV:
         if entry is None or (stale and not allow_stale):
             return None
         return entry
+
+    # ── Stage 2C-1: Local Task Knowledge Foundation ─────────────────────────
+
+    def init_local_task_knowledge(self, manifest, n_amvs: Optional[int] = None):
+        """
+        Initialize independent per-AMV local task knowledge from a mission
+        manifest (sequence of TaskSpec or Task objects). Never retains mutable
+        references to global Task objects or shared peer state.
+        """
+        peer_count = int(getattr(config, "N_AMVS", 5) if n_amvs is None else n_amvs)
+        if peer_count < 1:
+            raise ValueError(f"n_amvs must be >= 1, got {peer_count!r}")
+
+        self.task_specs = {}
+        self.local_task_table = {}
+        self.author_seq = {}
+
+        specs = []
+        seen_ids = set()
+        for item in manifest:
+            if isinstance(item, TaskSpec):
+                spec = item
+            elif isinstance(item, Task):
+                if getattr(item, "is_dummy", False):
+                    continue
+                spec = TaskSpec.from_task(item)
+            else:
+                raise TypeError(f"Manifest item must be TaskSpec or Task, got {type(item).__name__}")
+            if spec.task_id in seen_ids:
+                raise ValueError(f"Duplicate task_id {spec.task_id!r} in mission manifest")
+            seen_ids.add(spec.task_id)
+            specs.append(spec)
+
+        specs.sort(key=lambda s: s.task_id)
+        for spec in specs:
+            tid = spec.task_id
+            self.task_specs[tid] = spec
+            self.author_seq[tid] = 0
+            self.local_task_table[tid] = TaskKnowledge(
+                tid=tid,
+                spec=spec,
+                completions=set(),
+                claims_by_amv={aid: None for aid in range(peer_count)},
+                fenced_up_to_seq={aid: 0 for aid in range(peer_count)},
+            )
+
+    def next_task_author_seq(self, tid: int) -> int:
+        """Advance and return this AMV's monotonic single-writer sequence for tid."""
+        if tid not in self.local_task_table:
+            raise KeyError(f"Unknown task_id {tid!r} in AMV{self.amv_id} local_task_table")
+        fenced_floor = int(self.local_task_table[tid].fenced_up_to_seq.get(self.amv_id, 0))
+        curr = int(self.author_seq.get(tid, 0))
+        nxt = max(curr, fenced_floor) + 1
+        self.author_seq[tid] = nxt
+        return nxt
+
+    def record_local_claim(
+        self,
+        tid: int,
+        bid_value: float,
+        current_timestep: int,
+        lease_ttl: Optional[int] = None,
+    ) -> OwnerSlot:
+        """Record a local claim slot strictly inside this AMV's local_task_table."""
+        tk = self.local_task_table[tid]
+        ttl = int(getattr(config, "CLAIM_LEASE_TTL", 40) if lease_ttl is None else lease_ttl)
+        seq = self.next_task_author_seq(tid)
+        slot = OwnerSlot(
+            amv_id=int(self.amv_id),
+            seq=seq,
+            status="claimed",
+            bid_value=normalize_float(bid_value),
+            claimed_at=int(current_timestep),
+            lease_expires_at=int(current_timestep) + ttl,
+            serving_started_at=None,
+            remaining_dwell_est=0,
+            updated_at=int(current_timestep),
+        )
+        tk.claims_by_amv[int(self.amv_id)] = slot
+        return slot.clone()
+
+    def record_local_serving(
+        self,
+        tid: int,
+        current_timestep: int,
+        bid_value: Optional[float] = None,
+        dwell_time: Optional[int] = None,
+    ) -> OwnerSlot:
+        """Record a local serving slot strictly inside this AMV's local_task_table."""
+        tk = self.local_task_table[tid]
+        prev = tk.claims_by_amv.get(int(self.amv_id))
+        dwell = int(getattr(config, "TASK_DWELL_TIME", 8) if dwell_time is None else dwell_time)
+        hard_timeout = int(getattr(config, "SERVING_HARD_TIMEOUT", 30))
+        resolved_bid = (
+            normalize_float(bid_value)
+            if bid_value is not None
+            else (prev.bid_value if prev is not None else 0.0)
+        )
+        claimed_at = prev.claimed_at if (prev is not None and prev.status == "claimed") else int(current_timestep)
+        seq = self.next_task_author_seq(tid)
+        slot = OwnerSlot(
+            amv_id=int(self.amv_id),
+            seq=seq,
+            status="serving",
+            bid_value=resolved_bid,
+            claimed_at=claimed_at,
+            lease_expires_at=int(current_timestep) + hard_timeout,
+            serving_started_at=int(current_timestep),
+            remaining_dwell_est=dwell,
+            updated_at=int(current_timestep),
+        )
+        tk.claims_by_amv[int(self.amv_id)] = slot
+        return slot.clone()
+
+    def record_local_release(
+        self,
+        tid: int,
+        current_timestep: int,
+        bid_value: float = 0.0,
+    ) -> OwnerSlot:
+        """
+        Record an explicit release slot strictly inside this AMV's local_task_table.
+        Preserves the prior episode's `claimed_at` when transitioning out of an
+        active claim/serving slot while recording the release time in `updated_at`.
+        """
+        tk = self.local_task_table[tid]
+        prev = tk.claims_by_amv.get(int(self.amv_id))
+        claimed_at = (
+            int(prev.claimed_at)
+            if (prev is not None and prev.status in ("claimed", "serving"))
+            else int(current_timestep)
+        )
+        seq = self.next_task_author_seq(tid)
+        slot = OwnerSlot(
+            amv_id=int(self.amv_id),
+            seq=seq,
+            status="released",
+            bid_value=normalize_float(bid_value),
+            claimed_at=claimed_at,
+            lease_expires_at=int(current_timestep),
+            serving_started_at=None,
+            remaining_dwell_est=0,
+            updated_at=int(current_timestep),
+        )
+        tk.claims_by_amv[int(self.amv_id)] = slot
+        return slot.clone()
+
+    def record_local_completion(
+        self,
+        tid: int,
+        current_timestep: int,
+        quality: str = "completed_clean",
+        completion_sig: Optional[str] = None,
+    ) -> CompletionEvent:
+        """Record a completion event strictly inside this AMV's local_task_table."""
+        tk = self.local_task_table[tid]
+        ev = CompletionEvent(
+            event_id=f"comp-{int(tid)}-{int(self.amv_id)}-{int(current_timestep)}",
+            completed_by=int(self.amv_id),
+            completed_at=int(current_timestep),
+            quality=str(quality),
+            completion_sig=completion_sig,
+        )
+        tk.completions.add(ev)
+        return ev
+
+    def get_local_task_knowledge(self, tid: int) -> Optional[TaskKnowledge]:
+        """Return an independent copy of this AMV's local knowledge for tid."""
+        tk = self.local_task_table.get(tid)
+        return tk.clone() if tk is not None else None
 
     def __repr__(self):
         task_id = self.assigned_task.task_id if self.assigned_task else None
