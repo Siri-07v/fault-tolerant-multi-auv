@@ -83,14 +83,17 @@ def _ingest_telemetry_for_step(comms, amvs, amv_by_id, timestep, counters):
             continue
         for env in env_list:
             res = recv_amv.receive_telemetry(
-                env.payload, received_timestep=timestep, message_id=env.message_id
+                env.payload,
+                received_timestep=timestep,
+                message_id=env.message_id,
+                expires_at=env.expires_at,
             )
             reason = res.get("reason")
             if reason == "duplicate":
                 counters["duplicates"] += 1
             elif reason == "out_of_order":
                 counters["out_of_order"] += 1
-            elif reason == "invalid":
+            elif reason in ("invalid", "checksum_invalid", "expired"):
                 counters["invalid"] += 1
             elif reason == "stale":
                 counters["stale_rejected"] += 1
@@ -142,6 +145,14 @@ def _record_telemetry_observability(amvs, timestep, age_samples, stale_ratio_ser
 
 
 def main():
+    if (
+        getattr(config, "NEIGHBOR_REACHABILITY_ENABLED", False)
+        or getattr(config, "DECENTRALIZED_COORD_ENABLED", False)
+        or getattr(config, "PARTITION_AWARE_ENABLED", False)
+        or getattr(config, "STATE_SYNC_ENABLED", False)
+    ):
+        config.validate_stage2c_config()
+
     if config.FIXED_SEED is not None:
         seed = config.FIXED_SEED
     else:
@@ -1011,6 +1022,11 @@ def main():
             _broadcast_telemetry_for_step(comms, amvs, t, telemetry_counts)
             _ingest_telemetry_for_step(comms, amvs, amv_by_id, t, telemetry_counts)
             _record_telemetry_observability(amvs, t, telemetry_age_samples, telemetry_stale_ratio_series)
+
+        # 12e — Stage 2C-2: Step per-AMV local reachability & partition observer once per timestep
+        if getattr(config, "NEIGHBOR_REACHABILITY_ENABLED", False):
+            for amv in amvs:
+                amv.step_reachability_monitor(t)
 
         # 13 — Physics logging
         for amv in amvs:

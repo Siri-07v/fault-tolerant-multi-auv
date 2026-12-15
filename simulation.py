@@ -89,6 +89,37 @@ class CompletionEvent:
 
 
 @dataclass
+class NeighborReachabilityRecord:
+    """Per-neighbor local communication observation record (Stage 2C-2)."""
+
+    neighbor_id: int
+    state: str
+    first_heard_timestep: int
+    last_msg_received_timestep: int
+    last_telemetry_timestamp: int
+    last_seq_num: int
+    missed_intervals: int
+    consecutive_recent_receipts: int
+    last_state_change_timestep: int
+    link_quality_ewma: float
+
+    def clone(self) -> "NeighborReachabilityRecord":
+        """Return an independent copy of this reachability record."""
+        return NeighborReachabilityRecord(
+            neighbor_id=int(self.neighbor_id),
+            state=str(self.state),
+            first_heard_timestep=int(self.first_heard_timestep),
+            last_msg_received_timestep=int(self.last_msg_received_timestep),
+            last_telemetry_timestamp=int(self.last_telemetry_timestamp),
+            last_seq_num=int(self.last_seq_num),
+            missed_intervals=int(self.missed_intervals),
+            consecutive_recent_receipts=int(self.consecutive_recent_receipts),
+            last_state_change_timestep=int(self.last_state_change_timestep),
+            link_quality_ewma=float(self.link_quality_ewma),
+        )
+
+
+@dataclass
 class OwnerSlot:
     """
     Single-writer per-(tid, amv_id) ownership/release slot.
@@ -229,6 +260,12 @@ class AMV:
         self.task_specs = {}
         self.local_task_table = {}
         self.author_seq = {}
+
+        # ── Stage 2C-2: Neighbor reachability & local connectivity belief ──
+        self.neighbor_reachability = {}
+        self._rx_this_step = set()
+        self.local_connectivity_state = "NO_PEERS_DISCOVERED"
+        self.startup_isolated = False
 
     # ── Properties ──────────────────────────────────────────────────────────
 
@@ -838,10 +875,14 @@ class AMV:
         received_timestep: int,
         message_id: str = None,
         staleness_window: int = None,
+        expires_at: Optional[int] = None,
+        checksum_valid: Optional[bool] = None,
     ) -> dict:
         """
         Validate and ingest a telemetry payload into this AMV's local neighbor cache.
         Handles duplicates and out-of-order messages without refreshing age/staleness.
+        When NEIGHBOR_REACHABILITY_ENABLED=True, valid monotonic telemetry updates
+        local link liveness strictly after envelope/integrity/TTL/dedup checks succeed.
         """
         if not self._validate_telemetry_payload(payload):
             return {"accepted": False, "reason": "invalid"}
@@ -849,6 +890,20 @@ class AMV:
         sender_id = payload["amv_id"]
         if sender_id == self.amv_id:
             return {"accepted": False, "reason": "self"}
+
+        if checksum_valid is False:
+            return {"accepted": False, "reason": "checksum_invalid"}
+        if checksum_valid is None and "checksum" in payload:
+            from security.message_integrity import MessageIntegrityVerifier
+            if not MessageIntegrityVerifier.verify_checksum(payload):
+                return {"accepted": False, "reason": "checksum_invalid"}
+            resolved_checksum_valid = True
+        else:
+            resolved_checksum_valid = True if checksum_valid is None else bool(checksum_valid)
+
+        recv_t = int(received_timestep)
+        if expires_at is not None and getattr(config, "MESSAGE_TTL_ENABLED", False) and recv_t > int(expires_at):
+            return {"accepted": False, "reason": "expired"}
 
         if message_id is not None and message_id in self._seen_telemetry_ids:
             return {"accepted": False, "reason": "duplicate"}
@@ -866,18 +921,41 @@ class AMV:
                     self._seen_telemetry_ids.add(message_id)
                 return {"accepted": False, "reason": "out_of_order"}
 
+        reach_enabled = bool(getattr(config, "NEIGHBOR_REACHABILITY_ENABLED", False))
+        if reach_enabled:
+            reach_rec = self.neighbor_reachability.get(sender_id)
+            if reach_rec is not None:
+                if msg_seq == reach_rec.last_seq_num:
+                    if message_id is not None:
+                        self._seen_telemetry_ids.add(message_id)
+                    return {"accepted": False, "reason": "duplicate"}
+                if msg_seq < reach_rec.last_seq_num:
+                    if message_id is not None:
+                        self._seen_telemetry_ids.add(message_id)
+                    return {"accepted": False, "reason": "out_of_order"}
+
         if message_id is not None:
             self._seen_telemetry_ids.add(message_id)
 
+        if reach_enabled:
+            self.on_valid_telemetry_liveness(
+                sender_id=sender_id,
+                received_timestep=recv_t,
+                msg_seq=msg_seq,
+                msg_ts=msg_ts,
+                expires_at=expires_at,
+                checksum_valid=resolved_checksum_valid,
+            )
+
         window = int(getattr(config, "TELEMETRY_STALENESS_WINDOW", 10) if staleness_window is None else staleness_window)
-        age = max(0, int(received_timestep) - msg_ts)
+        age = max(0, recv_t - msg_ts)
         if age > window:
             return {"accepted": False, "reason": "stale", "age": age, "is_stale": True}
 
         self.neighbor_telemetry[sender_id] = {
             "telemetry": copy.deepcopy(payload),
             "msg_timestamp": msg_ts,
-            "last_received_timestep": int(received_timestep),
+            "last_received_timestep": recv_t,
             "seq_num": msg_seq,
             "last_message_id": message_id,
             "age": age,
@@ -885,6 +963,195 @@ class AMV:
             "is_stale": False,
         }
         return {"accepted": True, "reason": "accepted", "age": age, "is_stale": False}
+
+    # ── Stage 2C-2: Local Neighbor Reachability & Partition Inference ──────
+
+    def on_valid_telemetry_liveness(
+        self,
+        sender_id: int,
+        received_timestep: int,
+        msg_seq: int,
+        msg_ts: int,
+        expires_at: Optional[int] = None,
+        checksum_valid: bool = True,
+    ) -> bool:
+        """
+        Update local neighbor reachability ONLY after validation, non-self,
+        integrity, TTL, deduplication, and monotonic sequence checks pass.
+        Strictly enforces sequence continuity (`msg_seq == prev_seq + 1`) for
+        recovery streak growth while resetting streak to 1 on any sequence gap.
+        """
+        if not getattr(config, "NEIGHBOR_REACHABILITY_ENABLED", False):
+            return False
+        if not checksum_valid:
+            return False
+        recv_t = int(received_timestep)
+        if expires_at is not None and getattr(config, "MESSAGE_TTL_ENABLED", False) and recv_t > int(expires_at):
+            return False
+        sid = int(sender_id)
+        seq = int(msg_seq)
+        ts = int(msg_ts)
+        if sid == self.amv_id or seq < 1:
+            return False
+
+        rec = self.neighbor_reachability.get(sid)
+        if rec is None:
+            self.neighbor_reachability[sid] = NeighborReachabilityRecord(
+                neighbor_id=sid,
+                state="REACHABLE",
+                first_heard_timestep=recv_t,
+                last_msg_received_timestep=recv_t,
+                last_telemetry_timestamp=ts,
+                last_seq_num=seq,
+                missed_intervals=0,
+                consecutive_recent_receipts=1,
+                last_state_change_timestep=recv_t,
+                link_quality_ewma=1.0,
+            )
+            self._rx_this_step.add(sid)
+            return True
+
+        if seq <= rec.last_seq_num:
+            return False
+
+        prev_seq = rec.last_seq_num
+        rec.last_seq_num = seq
+        if ts > rec.last_telemetry_timestamp:
+            rec.last_telemetry_timestamp = ts
+        rec.last_msg_received_timestep = recv_t
+        rec.missed_intervals = 0
+
+        is_contiguous = (seq == prev_seq + 1)
+        if not is_contiguous:
+            # Sequence gap: restart recovery streak from 1 even if already seen this step.
+            rec.consecutive_recent_receipts = 1
+
+        if sid not in self._rx_this_step:
+            if is_contiguous:
+                rec.consecutive_recent_receipts += 1
+            alpha = float(getattr(config, "LINK_QUALITY_EWMA_ALPHA", 0.20))
+            rec.link_quality_ewma = alpha * 1.0 + (1.0 - alpha) * rec.link_quality_ewma
+            self._rx_this_step.add(sid)
+
+        min_res = int(getattr(config, "REACHABILITY_MIN_RESIDENCE_STEPS", 3))
+        rec_streak = int(getattr(config, "REACHABILITY_RECOVERY_STREAK", 4))
+        q_recover = float(getattr(config, "LINK_QUALITY_RECOVER_THRESHOLD", 0.55))
+        res_elapsed = recv_t - rec.last_state_change_timestep
+
+        if rec.state == "UNREACHABLE":
+            if res_elapsed >= min_res:
+                if rec_streak == 1 and rec.link_quality_ewma >= q_recover:
+                    rec.state = "REACHABLE"
+                else:
+                    rec.state = "SUSPECT"
+                rec.last_state_change_timestep = recv_t
+        elif rec.state == "SUSPECT":
+            if (
+                rec.consecutive_recent_receipts >= rec_streak
+                and rec.link_quality_ewma >= q_recover
+                and res_elapsed >= min_res
+            ):
+                rec.state = "REACHABLE"
+                rec.last_state_change_timestep = recv_t
+
+        return True
+
+    def step_reachability_monitor(self, current_timestep: int):
+        """
+        Advance local silence timers, phase-aligned missed intervals, EWMA decay,
+        uniform residence hysteresis transitions, and local connectivity state.
+        Clears `_rx_this_step` strictly at the end of processing this timestep.
+        """
+        if not getattr(config, "NEIGHBOR_REACHABILITY_ENABLED", False):
+            return
+        t = int(current_timestep)
+        interval = max(1, int(getattr(config, "TELEMETRY_INTERVAL_STEPS", 1)))
+        alpha = float(getattr(config, "LINK_QUALITY_EWMA_ALPHA", 0.20))
+        t_suspect = int(getattr(config, "REACHABILITY_SUSPECT_STEPS", 8))
+        t_unreach = int(getattr(config, "REACHABILITY_UNREACHABLE_STEPS", 18))
+        min_res = int(getattr(config, "REACHABILITY_MIN_RESIDENCE_STEPS", 3))
+
+        for nid in sorted(self.neighbor_reachability.keys()):
+            rec = self.neighbor_reachability[nid]
+            if nid not in self._rx_this_step:
+                silence_age = max(0, t - rec.last_msg_received_timestep)
+                if silence_age > 0 and silence_age % interval == 0:
+                    rec.missed_intervals += 1
+                    rec.consecutive_recent_receipts = 0
+                    rec.link_quality_ewma = (1.0 - alpha) * rec.link_quality_ewma
+
+                res_elapsed = t - rec.last_state_change_timestep
+                if rec.state == "REACHABLE":
+                    if (
+                        silence_age >= t_suspect
+                        and rec.missed_intervals >= (t_suspect // interval)
+                        and res_elapsed >= min_res
+                    ):
+                        rec.state = "SUSPECT"
+                        rec.last_state_change_timestep = t
+                elif rec.state == "SUSPECT":
+                    if (
+                        silence_age >= t_unreach
+                        and rec.missed_intervals >= (t_unreach // interval)
+                        and res_elapsed >= min_res
+                    ):
+                        rec.state = "UNREACHABLE"
+                        rec.last_state_change_timestep = t
+
+        self._rx_this_step.clear()
+        self._update_local_connectivity_state(t)
+
+    def _update_local_connectivity_state(self, current_timestep: int):
+        """Recompute 4-state local connectivity classification from neighbor_reachability only."""
+        grace = int(getattr(config, "PARTITION_STARTUP_GRACE_STEPS", 12))
+        if not self.neighbor_reachability:
+            self.local_connectivity_state = "NO_PEERS_DISCOVERED"
+            self.startup_isolated = bool(int(current_timestep) > grace)
+            return
+
+        self.startup_isolated = False
+        n_reach = sum(1 for r in self.neighbor_reachability.values() if r.state == "REACHABLE")
+        n_susp = sum(1 for r in self.neighbor_reachability.values() if r.state == "SUSPECT")
+        n_unreach = sum(1 for r in self.neighbor_reachability.values() if r.state == "UNREACHABLE")
+
+        if n_reach >= 1 and n_susp == 0 and n_unreach == 0:
+            self.local_connectivity_state = "CONNECTED"
+        elif n_reach == 0 and n_susp == 0 and n_unreach >= 1:
+            self.local_connectivity_state = "ISOLATED"
+        else:
+            self.local_connectivity_state = "DEGRADED"
+
+    def get_neighbor_reachability(self, neighbor_id: int) -> Optional[NeighborReachabilityRecord]:
+        """Return an independent copy of local reachability state for `neighbor_id`, or None."""
+        rec = self.neighbor_reachability.get(int(neighbor_id))
+        return rec.clone() if rec is not None else None
+
+    def get_reachable_neighbors(self) -> set:
+        """Return locally observed REACHABLE peer IDs."""
+        return {nid for nid, r in self.neighbor_reachability.items() if r.state == "REACHABLE"}
+
+    def get_suspect_neighbors(self) -> set:
+        """Return locally observed SUSPECT peer IDs."""
+        return {nid for nid, r in self.neighbor_reachability.items() if r.state == "SUSPECT"}
+
+    def get_unreachable_neighbors(self) -> set:
+        """Return locally observed UNREACHABLE peer IDs."""
+        return {nid for nid, r in self.neighbor_reachability.items() if r.state == "UNREACHABLE"}
+
+    def get_local_connectivity_state(self) -> str:
+        """Return one of NO_PEERS_DISCOVERED, CONNECTED, DEGRADED, or ISOLATED."""
+        return str(self.local_connectivity_state)
+
+    def is_locally_partitioned(self) -> bool:
+        """
+        Return True iff at least one previously discovered peer is currently UNREACHABLE.
+        Strictly a local inference from local observations, not proof of global partition.
+        """
+        return any(r.state == "UNREACHABLE" for r in self.neighbor_reachability.values())
+
+    def is_locally_isolated(self) -> bool:
+        """Return True iff local_connectivity_state is ISOLATED."""
+        return self.local_connectivity_state == "ISOLATED"
 
     def refresh_telemetry_staleness(self, current_timestep: int, staleness_window: int = None):
         """Recompute age and stale status for all cached neighbors at `current_timestep`."""

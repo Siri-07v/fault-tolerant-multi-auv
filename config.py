@@ -2,6 +2,7 @@
 config.py — Central configuration for the AUV swarm simulation project.
 All tunable constants are defined here; no hardcoded values elsewhere.
 """
+import math
 import os
 
 # ─── Dataset ───────────────────────────────────────────────────────────────────
@@ -261,6 +262,16 @@ DECENTRALIZED_COORD_ENABLED = False  # Master opt-in for decentralized decision 
 LOCAL_TASK_STATE_ENABLED = False     # Opt-in to initialize per-AMV local task knowledge
 PARTITION_AWARE_ENABLED = False      # Opt-in for partition detection & reachability view
 STATE_SYNC_ENABLED = False           # Opt-in for multi-hop state_sync reconciliation
+NEIGHBOR_REACHABILITY_ENABLED = False  # Opt-in Stage 2C-2 local neighbor reachability observer
+
+# Stage 2C-2: Neighbor reachability hysteresis & startup grace (discrete timesteps)
+REACHABILITY_SUSPECT_STEPS = 8         # Silence steps before REACHABLE -> SUSPECT
+REACHABILITY_UNREACHABLE_STEPS = 18    # Silence steps before SUSPECT -> UNREACHABLE
+REACHABILITY_MIN_RESIDENCE_STEPS = 3   # Uniform minimum residence before any transition
+REACHABILITY_RECOVERY_STREAK = 4       # Consecutive contiguous sequences required for SUSPECT -> REACHABLE
+LINK_QUALITY_EWMA_ALPHA = 0.20         # EWMA smoothing factor for interval delivery quality
+LINK_QUALITY_RECOVER_THRESHOLD = 0.55  # Minimum EWMA required alongside recovery streak
+PARTITION_STARTUP_GRACE_STEPS = 12     # Startup grace window before startup_isolated flag activates
 
 # Lease, EDMC epoch, bounded recovery, sync & baseline tuning constants
 CLAIM_LEASE_TTL = 40                 # Timesteps before an unrenewed claim expires
@@ -282,6 +293,38 @@ CBBA_MAX_BUNDLE = 5                  # Bundle cap for baseline CBBA comparisons
 CBBA_KEEPALIVE_INTERVAL = 3          # Keepalive interval (steps) for throttled CBBA
 
 
+def _compute_ocean_1hop_delay_bound() -> int:
+    """Compute conservative worst-case 1-hop telemetry delivery bound (timesteps) inside OceanEnvironment."""
+    quantum_ms = float(TIMESTEP_DURATION_MS)
+    if isinstance(TIMESTEP_DURATION_MS, bool) or not math.isfinite(quantum_ms) or quantum_ms <= 0.0:
+        raise ValueError(f"TIMESTEP_DURATION_MS must be finite and > 0, got {TIMESTEP_DURATION_MS!r}")
+    max_range_m = float(ACOUSTIC_RANGE_SURFACE)
+    min_sound_speed = min(1467.0, float(SOUND_SPEED))
+    if max_range_m <= 0.0 or min_sound_speed <= 0.0:
+        raise ValueError("ACOUSTIC_RANGE_SURFACE and SOUND_SPEED must be > 0")
+    prop_ms = (max_range_m / min_sound_speed) * 1000.0
+    if bool(TX_SERIALIZATION_DELAY_ENABLED):
+        bitrate = float(ACOUSTIC_BITRATE_BPS)
+        msg_bits = float(TELEMETRY_MSG_BITS)
+        proc_ms = float(COMM_PROCESSING_DELAY_MS)
+        if bitrate <= 0.0 or msg_bits <= 0.0 or proc_ms < 0.0:
+            raise ValueError("Invalid bitrate/message-bits/processing-delay configuration")
+        ser_ms = (msg_bits / bitrate) * 1000.0
+    else:
+        ser_ms = 0.0
+        proc_ms = 0.0
+    jitter_ms = float(COMM_JITTER_MS)
+    if jitter_ms < 0.0 or not math.isfinite(jitter_ms):
+        raise ValueError(f"COMM_JITTER_MS must be finite and >= 0, got {COMM_JITTER_MS!r}")
+    d_ocean = int(math.ceil((prop_ms + ser_ms + proc_ms + jitter_ms) / quantum_ms))
+    if bool(MESSAGE_TTL_ENABLED):
+        ttl_steps = int(TELEMETRY_TTL_STEPS)
+        if ttl_steps < 1:
+            raise ValueError(f"TELEMETRY_TTL_STEPS must be >= 1, got {TELEMETRY_TTL_STEPS!r}")
+        return min(d_ocean, ttl_steps)
+    return d_ocean
+
+
 def validate_stage2c_config():
     """Validate Stage 2C feature flags and numeric invariants."""
     bool_flags = (
@@ -289,6 +332,7 @@ def validate_stage2c_config():
         "LOCAL_TASK_STATE_ENABLED",
         "PARTITION_AWARE_ENABLED",
         "STATE_SYNC_ENABLED",
+        "NEIGHBOR_REACHABILITY_ENABLED",
     )
     for name in bool_flags:
         if not isinstance(globals()[name], bool):
@@ -329,6 +373,70 @@ def validate_stage2c_config():
         raise ValueError("DEADLOCK_MIN_PROGRESS_M must be positive")
     if isinstance(STATE_SYNC_MAX_BITS, bool) or not isinstance(STATE_SYNC_MAX_BITS, int) or STATE_SYNC_MAX_BITS < 512:
         raise ValueError("STATE_SYNC_MAX_BITS must be an int >= 512")
+
+    # Stage 2C-2 Tier A: General reachability sanity checks (run regardless of feature flag)
+    for name in ("REACHABILITY_SUSPECT_STEPS", "REACHABILITY_UNREACHABLE_STEPS", "REACHABILITY_RECOVERY_STREAK"):
+        val = globals()[name]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(f"{name} must be an int >= 1, got {val!r}")
+    for name in ("REACHABILITY_MIN_RESIDENCE_STEPS", "PARTITION_STARTUP_GRACE_STEPS"):
+        val = globals()[name]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{name} must be an int >= 0, got {val!r}")
+    for name in ("LINK_QUALITY_EWMA_ALPHA", "LINK_QUALITY_RECOVER_THRESHOLD"):
+        val = globals()[name]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or not (0.0 < float(val) <= 1.0):
+            raise ValueError(f"{name} must be finite and in (0.0, 1.0], got {val!r}")
+
+    # Stage 2C-2 Tier B: Cross-parameter dependency & timing validation (ONLY when enabled)
+    if NEIGHBOR_REACHABILITY_ENABLED:
+        missing_tel = [flag for flag in ("TELEMETRY_ENABLED", "TYPED_INBOX_ENABLED") if not globals()[flag]]
+        if missing_tel:
+            raise ValueError(
+                f"NEIGHBOR_REACHABILITY_ENABLED=True requires {', '.join(missing_tel)} to be True"
+            )
+        interval = TELEMETRY_INTERVAL_STEPS
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
+            raise ValueError(f"TELEMETRY_INTERVAL_STEPS must be an int >= 1, got {interval!r}")
+        d_bound = _compute_ocean_1hop_delay_bound()
+        if REACHABILITY_MIN_RESIDENCE_STEPS > REACHABILITY_SUSPECT_STEPS:
+            raise ValueError(
+                f"REACHABILITY_MIN_RESIDENCE_STEPS ({REACHABILITY_MIN_RESIDENCE_STEPS}) must be <= "
+                f"REACHABILITY_SUSPECT_STEPS ({REACHABILITY_SUSPECT_STEPS})"
+            )
+        min_suspect = max(2 * interval, 4)
+        if REACHABILITY_SUSPECT_STEPS < min_suspect:
+            raise ValueError(
+                f"REACHABILITY_SUSPECT_STEPS ({REACHABILITY_SUSPECT_STEPS}) must be >= max(2 * "
+                f"TELEMETRY_INTERVAL_STEPS, 4) = {min_suspect}"
+            )
+        min_unreach = REACHABILITY_SUSPECT_STEPS + max(2 * interval, REACHABILITY_MIN_RESIDENCE_STEPS + 1, 4)
+        if REACHABILITY_UNREACHABLE_STEPS < min_unreach:
+            raise ValueError(
+                f"REACHABILITY_UNREACHABLE_STEPS ({REACHABILITY_UNREACHABLE_STEPS}) must be >= {min_unreach}"
+            )
+        if REACHABILITY_UNREACHABLE_STEPS <= d_bound:
+            raise ValueError(
+                f"REACHABILITY_UNREACHABLE_STEPS ({REACHABILITY_UNREACHABLE_STEPS}) must exceed 1-hop delay bound ({d_bound})"
+            )
+        if MESSAGE_TTL_ENABLED and REACHABILITY_UNREACHABLE_STEPS <= TELEMETRY_TTL_STEPS:
+            raise ValueError(
+                f"REACHABILITY_UNREACHABLE_STEPS ({REACHABILITY_UNREACHABLE_STEPS}) must exceed "
+                f"TELEMETRY_TTL_STEPS ({TELEMETRY_TTL_STEPS}) when MESSAGE_TTL_ENABLED=True"
+            )
+        if REACHABILITY_RECOVERY_STREAK > 1:
+            span = (REACHABILITY_RECOVERY_STREAK - 1) * interval
+            if span < REACHABILITY_MIN_RESIDENCE_STEPS:
+                raise ValueError(
+                    f"(REACHABILITY_RECOVERY_STREAK - 1) * TELEMETRY_INTERVAL_STEPS ({span}) must be >= "
+                    f"REACHABILITY_MIN_RESIDENCE_STEPS ({REACHABILITY_MIN_RESIDENCE_STEPS})"
+                )
+        min_grace = interval + d_bound
+        if PARTITION_STARTUP_GRACE_STEPS < min_grace:
+            raise ValueError(
+                f"PARTITION_STARTUP_GRACE_STEPS ({PARTITION_STARTUP_GRACE_STEPS}) must be >= "
+                f"TELEMETRY_INTERVAL_STEPS + d_bound ({min_grace})"
+            )
 
     # Stage 2C cross-flag dependency enforcement (never auto-enable prerequisites)
     if DECENTRALIZED_COORD_ENABLED and not LOCAL_TASK_STATE_ENABLED:
