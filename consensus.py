@@ -884,7 +884,11 @@ class MieleConsensus:
                 eff_st, eff_own, _ = derive_local_task_view(amv.local_task_table[tid])
 
                 if action == "withdraw":
-                    if st.candidate_owner == origin and eff_st == "unassigned":
+                    if (
+                        st.candidate_owner == origin
+                        and c_seq >= int(st.candidate_coord_seq)
+                        and eff_st == "unassigned"
+                    ):
                         st.candidate_owner = None
                         st.candidate_price = float(msg.get("pre_withdraw_floor", 0.0))
                         st.candidate_coord_seq = c_seq
@@ -1000,9 +1004,19 @@ class MieleConsensus:
                 ):
                     amv.enter_assignment(reason="async_auction_seek", timestep=t_cur)
 
-        # 3b. Withdraw uncommitted provisional bid if AMV exited FSM_ASSIGNMENT or holds a task
+        # 3b. Withdraw uncommitted provisional bid if AMV exited FSM_ASSIGNMENT,
+        # holds a committed task, or became paused / low-energy / low-availability
         prov_tid = self.provisional_target_tid.get(amv_id)
-        if prov_tid is not None and (amv.fsm_state != config.FSM_ASSIGNMENT or amv.local_active_tid is not None):
+        cannot_bid = (
+            getattr(amv, "paused_until_timestep", 0) > t_cur
+            or amv.energy <= config.ENERGY_REALLOC_THRESHOLD
+            or amv.availability < config.BID_AVAILABILITY_THRESHOLD
+        )
+        if prov_tid is not None and (
+            amv.fsm_state != config.FSM_ASSIGNMENT
+            or amv.local_active_tid is not None
+            or cannot_bid
+        ):
             st_old = states[prov_tid]
             if (
                 st_old.candidate_owner == amv_id
@@ -1018,7 +1032,7 @@ class MieleConsensus:
 
         # 4. Bid, withdraw-on-switch, & independent per-task settle check inside FSM_ASSIGNMENT
         if amv.fsm_state == config.FSM_ASSIGNMENT and amv.local_active_tid is None:
-            if getattr(amv, "paused_until_timestep", 0) > t_cur or amv.energy <= config.ENERGY_REALLOC_THRESHOLD:
+            if cannot_bid:
                 return outbound
 
             candidates = amv.get_local_unassigned_task_views(current_timestep=t_cur)

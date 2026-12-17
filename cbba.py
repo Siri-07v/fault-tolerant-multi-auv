@@ -708,7 +708,9 @@ class CBBAAllocator:
             }
         )
 
-        # Step A: Clean locally completed tasks and lock active local_active_tid
+        # Step A: Clean expired CBBA chunk buffers, completed tasks, cooldown/released tasks, and lock active task
+        if hasattr(amv, "cleanup_expired_cbba_buffers"):
+            amv.cleanup_expired_cbba_buffers(t_cur)
         completed_tids = {
             int(tid) for tid, tk in amv.local_task_table.items()
             if derive_local_task_view(tk)[0] == "completed"
@@ -718,6 +720,27 @@ class CBBAAllocator:
         for tid in completed_tids:
             self.z[i][tid] = None
             self.y[i][tid] = 0.0
+
+        # Purge uncommitted/released bundle items if task is in rebid cooldown or AMV became ineligible
+        cannot_bid = (
+            getattr(amv, "paused_until_timestep", 0) > t_cur
+            or amv.energy <= config.ENERGY_REALLOC_THRESHOLD
+            or amv.availability < config.BID_AVAILABILITY_THRESHOLD
+        )
+        for idx, b_tid in enumerate(list(self.bundles[i])):
+            if int(b_tid) == amv.local_active_tid:
+                continue
+            if int(amv.rebid_cooldown_until.get(int(b_tid), -1)) > t_cur or (
+                amv.local_active_tid is None and cannot_bid
+            ):
+                released_tail = self.bundles[i][idx:]
+                for rt in released_tail:
+                    if self.z[i].get(rt) == i:
+                        self.z[i][rt] = None
+                        self.y[i][rt] = 0.0
+                self.bundles[i] = self.bundles[i][:idx]
+                self.paths[i] = [rt for rt in self.paths[i] if rt not in released_tail]
+                break
 
         if amv.local_active_tid is not None:
             active_tid = int(amv.local_active_tid)

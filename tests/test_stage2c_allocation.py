@@ -147,11 +147,21 @@ def test_t2_oracle_trap_strict_isolation(monkeypatch):
     amv.enter_assignment(reason="t2", timestep=1)
     _seed_reachable_fresh_peer(amv, peer_id=1, t=1, seq=1)
 
-    # Plant poisoned traps where legacy paths used global state
+    # Plant poisoned traps where legacy paths used global state + explicit CommsMesh.graph spy
     poison_task = _PoisonedProxy("global Task")
     amv.assigned_task = poison_task
     amv._patrol_tasks = [poison_task]
-    _ = _PoisonedProxy("comms.graph")
+    poison_comms = _PoisonedProxy("comms.graph")
+    amv._comms_mesh = poison_comms
+
+    # Spy on NetworkX Graph.neighbors / CommsMesh.algebraic_connectivity / comms.graph during allocator & AMV isolation
+    import networkx as nx
+    graph_reads = []
+    orig_neighbors = nx.Graph.neighbors
+    def _spy_neighbors(self, n):
+        graph_reads.append(("neighbors", n))
+        raise AssertionError(f"Forbidden comms.graph.neighbors({n}) access during isolated execution")
+    monkeypatch.setattr(nx.Graph, "neighbors", _spy_neighbors)
 
     peer_view = amv.build_local_epistemic_peer_view(1)
     non_comp = amv.get_local_non_completed_task_views()
@@ -179,6 +189,58 @@ def test_t2_oracle_trap_strict_isolation(monkeypatch):
     assert isinstance(cons.step_async_for_amv(amv, [], 22), list)
     cbba = CBBAAllocator(n_amvs=2, n_tasks=2)
     assert isinstance(cbba.step_async_for_amv(amv, [], 22), list)
+    assert graph_reads == []
+
+    # Also spy at full main.main() runtime: verify neither Miele nor CBBA touches comms.graph during step_async_for_amv
+    monkeypatch.setattr(nx.Graph, "neighbors", orig_neighbors)
+    import main as main_mod
+    active_allocator_guard = {"active": False, "violations": 0}
+    orig_has_node = nx.Graph.has_node
+    orig_has_edge = nx.Graph.has_edge
+
+    def _guard_neighbors(self, n):
+        if active_allocator_guard["active"]:
+            active_allocator_guard["violations"] += 1
+            raise AssertionError("Allocator accessed comms.graph.neighbors")
+        return orig_neighbors(self, n)
+
+    def _guard_has_edge(self, u, v):
+        if active_allocator_guard["active"]:
+            active_allocator_guard["violations"] += 1
+            raise AssertionError("Allocator accessed comms.graph.has_edge")
+        return orig_has_edge(self, u, v)
+
+    def _guard_has_node(self, n):
+        if active_allocator_guard["active"]:
+            active_allocator_guard["violations"] += 1
+            raise AssertionError("Allocator accessed comms.graph.has_node")
+        return orig_has_node(self, n)
+
+    monkeypatch.setattr(nx.Graph, "neighbors", _guard_neighbors)
+    monkeypatch.setattr(nx.Graph, "has_edge", _guard_has_edge)
+    monkeypatch.setattr(nx.Graph, "has_node", _guard_has_node)
+
+    for cls_alloc in (MieleConsensus, CBBAAllocator):
+        orig_step = cls_alloc.step_async_for_amv
+        def _wrapped_step(self, amv_arg, msgs_arg, t_arg, _orig=orig_step):
+            active_allocator_guard["active"] = True
+            try:
+                return _orig(self, amv_arg, msgs_arg, t_arg)
+            finally:
+                active_allocator_guard["active"] = False
+        monkeypatch.setattr(cls_alloc, "step_async_for_amv", _wrapped_step)
+
+    for alloc_mode in ("auction", "cbba"):
+        with monkeypatch.context() as m:
+            _enable_full_2c3(m, allocator_mode=alloc_mode)
+            m.setattr(config, "SIMULATION_TIMESTEPS", 15)
+            m.setattr(config, "FIXED_SEED", 123)
+            m.setattr(config, "SAVE_PLOTS", False)
+            m.setattr(config, "LIVE_VIZ_ENABLED", False)
+            m.setattr(config, "DYNAMIC_TASK_RESPAWN", False)
+            m.setattr(config, "STRESS_SCENARIO", "none")
+            main_mod.main()
+    assert active_allocator_guard["violations"] == 0
 
 
 # ─── T3: Valid & Invalid task_event Transport Through CommsMesh ───────────
@@ -205,15 +267,17 @@ def test_t3_task_event_transport_and_validation(monkeypatch):
         0, 1, desc["payload"], 1,
         message_type=desc["message_type"], size_bits=desc["size_bits"], ttl_steps=desc["ttl_steps"],
     ) is True
-    assert comms.negotiation_stats["sent"] == 0  # Decision C: task_event stays outside comms.negotiation_stats
+    assert comms.negotiation_stats["offered"] == 0  # Decision C: task_event stays outside comms.negotiation_stats
     assert comms.messages_offered == 1
 
     comms.advance_queue(1)
-    envs = comms.deliver_envelopes(1, message_types=("task_event",), receiver_ids=[1]).get(1, [])
+    assert comms.deliver_envelopes(1, message_types=("task_event",), receiver_ids=[1]).get(1, []) == []  # Physical raw_steps >= 1
+    comms.advance_queue(2)
+    envs = comms.deliver_envelopes(2, message_types=("task_event",), receiver_ids=[1]).get(1, [])
     assert len(envs) == 1
-    accepted = amv1.ingest_coord_envelopes(envs, 1)
+    accepted = amv1.ingest_coord_envelopes(envs, 2)
     assert len(accepted) == 1
-    changed, _ = amv1.ingest_task_event(accepted[0], 1)
+    changed, _ = amv1.ingest_task_event(accepted[0], 2)
     assert changed is True
     assert derive_local_task_view(amv1.local_task_table[0])[0:2] == ("claimed", 0)
 
@@ -223,6 +287,54 @@ def test_t3_task_event_transport_and_validation(monkeypatch):
     expired_env = _sign_env(0, 1, "task_event", {**desc["payload"], "coord_seq": 99}, 2, ttl=1, seq=11)
     bad_tid = _sign_env(0, 1, "task_event", {**desc["payload"], "task_id": 99, "coord_seq": 99}, 2, seq=12)
     assert amv1.ingest_coord_envelopes([bad_hmac, expired_env, bad_tid], 5) == []
+
+
+def test_t3b_decentralized_runtime_never_invokes_untyped_deliver_messages(monkeypatch):
+    """Runtime spy verifying main.py never invokes untyped deliver_messages() in decentralized mode."""
+    import main as main_mod
+
+    untyped_calls = []
+    typed_coord_calls = []
+    orig_deliver_messages = CommsMesh.deliver_messages
+    orig_deliver_envelopes = CommsMesh.deliver_envelopes
+
+    def _spy_deliver_messages(self, current_timestep, message_types=None, receiver_ids=None, peek=False):
+        if message_types is None:
+            untyped_calls.append(int(current_timestep))
+            raise AssertionError(f"Forbidden untyped comms.deliver_messages({current_timestep}) called")
+        return orig_deliver_messages(self, current_timestep, message_types=message_types, receiver_ids=receiver_ids, peek=peek)
+
+    def _spy_deliver_envelopes(self, current_timestep, message_types=None, receiver_ids=None, peek=False):
+        if message_types is not None and "telemetry" not in message_types:
+            typed_coord_calls.append((int(current_timestep), tuple(message_types), tuple(receiver_ids or ())))
+        return orig_deliver_envelopes(self, current_timestep, message_types=message_types, receiver_ids=receiver_ids, peek=peek)
+
+    monkeypatch.setattr(CommsMesh, "deliver_messages", _spy_deliver_messages)
+    monkeypatch.setattr(CommsMesh, "deliver_envelopes", _spy_deliver_envelopes)
+
+    for alloc_mode, tel_flag, reach_flag in [
+        ("auction", True, True),
+        ("cbba", True, True),
+        ("auction", False, False),
+    ]:
+        typed_coord_calls.clear()
+        with monkeypatch.context() as m:
+            _enable_full_2c3(m, allocator_mode=alloc_mode)
+            m.setattr(config, "TELEMETRY_ENABLED", tel_flag)
+            m.setattr(config, "NEIGHBOR_REACHABILITY_ENABLED", reach_flag)
+            m.setattr(config, "REACHABILITY_COORD_ENABLED", reach_flag)
+            m.setattr(config, "SIMULATION_TIMESTEPS", 15)
+            m.setattr(config, "FIXED_SEED", 123)
+            m.setattr(config, "SAVE_PLOTS", False)
+            m.setattr(config, "LIVE_VIZ_ENABLED", False)
+            m.setattr(config, "DYNAMIC_TASK_RESPAWN", False)
+            m.setattr(config, "STRESS_SCENARIO", "none")
+            res = main_mod.main()
+            assert res["log_df"] is not None
+        assert untyped_calls == []
+        assert len(typed_coord_calls) > 0
+        expected_types = ("cbba", "task_event") if alloc_mode == "cbba" else ("auction", "outbid", "task_event")
+        assert all(mt == expected_types and len(rids) == 1 for _, mt, rids in typed_coord_calls)
 
 
 # ─── T4: Task-Scoped Sequences, Verified Outbid Origin, & No-Relay ─────────
@@ -471,6 +583,20 @@ def test_t7_independent_settling_withdrawals_and_expiry(monkeypatch):
     # Once unpaused, AMV 1 can immediately re-bid on Task 1 from fresh floor!
     out_rebid = cons.step_async_for_amv(amv1, [], exp_t + 3)
     assert any(d["message_type"] == "auction" and d["payload"]["task_id"] == 1 for d in out_rebid)
+
+    # (d) Provisional bid owned by AMV itself MUST emit explicit withdraw when paused/low-energy in FSM_ASSIGNMENT
+    amv_p = _make_amv(0, (100.0, 100.0))
+    amv_p.init_local_task_knowledge(manifest, n_amvs=2)
+    amv_p.enter_assignment(reason="t7_pause_wd", timestep=10)
+    monkeypatch.setattr(config, "NEGOTIATION_DELAY_ENABLED", True)
+    cons_p = MieleConsensus(n_amvs=2, n_tasks=2)
+    cons_p.step_async_for_amv(amv_p, [], 10)
+    assert cons_p.provisional_target_tid[0] == 0
+    amv_p.paused_until_timestep = 15
+    out_pwd = cons_p.step_async_for_amv(amv_p, [], 11)
+    assert cons_p.provisional_target_tid[0] is None
+    assert cons_p.task_auction_states[0][0].candidate_owner is None
+    assert any(d["message_type"] == "auction" and d["payload"]["action"] == "withdraw" and d["payload"]["task_id"] == 0 for d in out_pwd)
 
 
 # ─── T8 & T8b: CBBA Serializer, Direct-Only Rules, & Atomic Chunk Assembly ─
@@ -737,12 +863,22 @@ def test_t13_validator_limits_ttl_margins_and_e2e_baselines(monkeypatch):
         with pytest.raises(ValueError, match="CBBA_TTL_STEPS"):
             config.validate_stage2c_config()
 
+    with monkeypatch.context() as m:
+        m.setattr(config, "ALLOCATOR_MODE", "cbba")
+        m.setattr(config, "N_AMVS", 16)
+        m.setattr(config, "N_TASKS", 256)
+        m.setattr(config, "CBBA_MAX_BUNDLE", 16)
+        m.setattr(config, "CBBA_MSG_BITS", 696)  # fixed=396+256=652 -> 1 entry/chunk -> 256 > 255 chunks
+        with pytest.raises(ValueError, match="MAX_CBBA_CHUNKS"):
+            config.validate_stage2c_config()
+
     # 3. Smoke-run baselines B1, B2, B3-Async (Auction & CBBA), B4-2C3 (Auction & CBBA)
     import main as main_mod
     for mode, flags in [
         ("B1-Legacy", {"ALLOCATOR_MODE": "auction", "LEGACY_COMMS_MODE": True, "DECENTRALIZED_COORD_ENABLED": False, "LOCAL_TASK_STATE_ENABLED": False, "REACHABILITY_COORD_ENABLED": False}),
         ("B2-Oracle", {"ALLOCATOR_MODE": "auction", "LEGACY_COMMS_MODE": False, "PLP_NORMALIZED_ENABLED": True, "NEGOTIATION_DELAY_ENABLED": True, "TX_SERIALIZATION_DELAY_ENABLED": True, "TYPED_INBOX_ENABLED": True, "TELEMETRY_ENABLED": True, "DECENTRALIZED_COORD_ENABLED": False, "LOCAL_TASK_STATE_ENABLED": False, "REACHABILITY_COORD_ENABLED": False}),
         ("B3-Async-Auction", {"ALLOCATOR_MODE": "auction", "LEGACY_COMMS_MODE": False, "PLP_NORMALIZED_ENABLED": True, "NEGOTIATION_DELAY_ENABLED": True, "TX_SERIALIZATION_DELAY_ENABLED": True, "TYPED_INBOX_ENABLED": True, "TELEMETRY_ENABLED": True, "LOCAL_TASK_STATE_ENABLED": True, "DECENTRALIZED_COORD_ENABLED": True, "NEIGHBOR_REACHABILITY_ENABLED": False, "REACHABILITY_COORD_ENABLED": False}),
+        ("B3-Async-CBBA", {"ALLOCATOR_MODE": "cbba", "LEGACY_COMMS_MODE": False, "PLP_NORMALIZED_ENABLED": True, "NEGOTIATION_DELAY_ENABLED": True, "TX_SERIALIZATION_DELAY_ENABLED": True, "TYPED_INBOX_ENABLED": True, "TELEMETRY_ENABLED": True, "LOCAL_TASK_STATE_ENABLED": True, "DECENTRALIZED_COORD_ENABLED": True, "NEIGHBOR_REACHABILITY_ENABLED": False, "REACHABILITY_COORD_ENABLED": False}),
         ("B4-2C3-Auction", {"ALLOCATOR_MODE": "auction", "LEGACY_COMMS_MODE": False, "PLP_NORMALIZED_ENABLED": True, "NEGOTIATION_DELAY_ENABLED": True, "TX_SERIALIZATION_DELAY_ENABLED": True, "TYPED_INBOX_ENABLED": True, "TELEMETRY_ENABLED": True, "LOCAL_TASK_STATE_ENABLED": True, "DECENTRALIZED_COORD_ENABLED": True, "NEIGHBOR_REACHABILITY_ENABLED": True, "REACHABILITY_COORD_ENABLED": True}),
         ("B4-2C3-CBBA", {"ALLOCATOR_MODE": "cbba", "LEGACY_COMMS_MODE": False, "PLP_NORMALIZED_ENABLED": True, "NEGOTIATION_DELAY_ENABLED": True, "TX_SERIALIZATION_DELAY_ENABLED": True, "TYPED_INBOX_ENABLED": True, "TELEMETRY_ENABLED": True, "LOCAL_TASK_STATE_ENABLED": True, "DECENTRALIZED_COORD_ENABLED": True, "NEIGHBOR_REACHABILITY_ENABLED": True, "REACHABILITY_COORD_ENABLED": True}),
     ]:
@@ -762,3 +898,96 @@ def test_t13_validator_limits_ttl_margins_and_e2e_baselines(monkeypatch):
                 assert res["coord_metrics"]["dispatch_counters"]["tx_attempts"] >= 0
             else:
                 assert "coord_metrics" not in res
+
+
+def test_t10b_connected_b3_async_vs_b4_2c3_under_delay_and_loss(monkeypatch):
+    """Matched-seed connected B3-Async vs B4-2C3 comparison under delayed negotiation and moderate packet loss."""
+    import main as main_mod
+
+    def _run_matched(reach_enabled: bool, seed: int, stress: str, s_start: int = 10, s_end: int = 25):
+        with monkeypatch.context() as m:
+            _enable_full_2c3(m, allocator_mode="auction")
+            m.setattr(config, "NEIGHBOR_REACHABILITY_ENABLED", reach_enabled)
+            m.setattr(config, "REACHABILITY_COORD_ENABLED", reach_enabled)
+            m.setattr(config, "COMM_JITTER_MS", 150.0)
+            m.setattr(config, "SIMULATION_TIMESTEPS", 80)
+            m.setattr(config, "FIXED_SEED", seed)
+            m.setattr(config, "SAVE_PLOTS", False)
+            m.setattr(config, "LIVE_VIZ_ENABLED", False)
+            m.setattr(config, "DYNAMIC_TASK_RESPAWN", False)
+            m.setattr(config, "STRESS_SCENARIO", stress)
+            m.setattr(config, "STRESS_START_TIMESTEP", s_start)
+            m.setattr(config, "STRESS_END_TIMESTEP", s_end)
+            return main_mod.main()
+
+    # Case 1: Nominal delayed + jittered ocean packet loss (seed 42)
+    res_b3_nom = _run_matched(False, seed=42, stress="none")
+    res_b4_nom = _run_matched(True, seed=42, stress="none")
+    cm_b3_nom = res_b3_nom["coord_metrics"]
+    cm_b4_nom = res_b4_nom["coord_metrics"]
+    assert res_b3_nom["tasks_completed_count"] >= 4
+    assert res_b4_nom["tasks_completed_count"] >= 4
+    assert cm_b4_nom["duplicate_physical_execution_count"] == 0
+    assert cm_b4_nom["connected_duplicate_claim_steps"] < cm_b3_nom["connected_duplicate_claim_steps"]
+    assert cm_b4_nom["unique_tasks_completed"] == res_b4_nom["tasks_completed_count"]
+
+    # Case 2: Intermittent fade / temporary moderate loss window (seed 7, comm_blackout t=10..25)
+    res_b3_fade = _run_matched(False, seed=7, stress="comm_blackout", s_start=10, s_end=25)
+    res_b4_fade = _run_matched(True, seed=7, stress="comm_blackout", s_start=10, s_end=25)
+    cm_b3_fade = res_b3_fade["coord_metrics"]
+    cm_b4_fade = res_b4_fade["coord_metrics"]
+    assert res_b4_fade["tasks_completed_count"] >= res_b3_fade["tasks_completed_count"]
+    assert cm_b4_fade["duplicate_physical_execution_count"] == 0
+    assert cm_b4_fade["connected_duplicate_claim_steps"] < cm_b3_fade["connected_duplicate_claim_steps"]
+
+
+def test_t11b_unilateral_deadlock_recovery_and_cooldown_end_to_end(monkeypatch):
+    """End-to-end 30-step unilateral DEADLOCK_TIMEOUT recovery and 10-step per-task cooldown."""
+    import main as main_mod
+
+    with monkeypatch.context() as m:
+        _enable_full_2c3(m, allocator_mode="auction")
+        m.setattr(config, "SIMULATION_TIMESTEPS", 75)
+        m.setattr(config, "FIXED_SEED", 42)
+        m.setattr(config, "SAVE_PLOTS", False)
+        m.setattr(config, "LIVE_VIZ_ENABLED", False)
+        m.setattr(config, "DYNAMIC_TASK_RESPAWN", False)
+        m.setattr(config, "STRESS_SCENARIO", "mass_fault")
+        m.setattr(config, "STRESS_START_TIMESTEP", 12)
+        m.setitem(config.AVAILABILITY, "actuator_degraded_severe", 0.20)
+        res = main_mod.main()
+
+    assert res["deadlock_timeout_fires"] >= 1
+    assert len(res["deadlock_log"]) == res["deadlock_timeout_fires"]
+    # Unilateral recovery never decrements consensus.mt or executes global peer resets
+    assert all(entry["mt_before"] == entry["mt_after"] for entry in res["deadlock_log"])
+
+    # Verify the released task got exact RECOVERY_BACKOFF_BASE (10-step) cooldown
+    amvs = res["amvs"]
+    timed_out_entries = [
+        entry for entry in res["deadlock_log"] if isinstance(entry.get("idled_amv"), int)
+    ]
+    assert timed_out_entries
+    sample = timed_out_entries[0]
+    aid = int(sample["idled_amv"])
+    fire_t = int(sample["timestep"])
+    amv = next(a for a in amvs if a.amv_id == aid)
+    assert len(amv.rebid_cooldown_until) >= 1
+    tid, cooldown_until = next(iter(amv.rebid_cooldown_until.items()))
+    assert cooldown_until == fire_t + config.RECOVERY_BACKOFF_BASE
+    assert all(tv.tid != tid for tv in amv.get_local_unassigned_task_views(current_timestep=fire_t))
+    assert any(tv.tid == tid for tv in amv.get_local_unassigned_task_views(current_timestep=cooldown_until))
+
+    # Also verify CBBA Step A purges a cooled-down task from bundles/paths/z cleanly
+    cbba = CBBAAllocator(n_amvs=2, n_tasks=2)
+    manifest = build_mission_manifest([Task(0, (100.0, 100.0), 1.0), Task(1, (300.0, 300.0), 1.0)])
+    amv_cb = _make_amv(0, (100.0, 100.0))
+    amv_cb.init_local_task_knowledge(manifest, n_amvs=2)
+    cbba.bundles[0] = [0, 1]
+    cbba.paths[0] = [0, 1]
+    cbba.z[0] = {0: 0, 1: 0}
+    cbba.y[0] = {0: 2.0, 1: 1.0}
+    amv_cb.rebid_cooldown_until[0] = 60
+    cbba.step_async_for_amv(amv_cb, [], 55)
+    assert 0 not in cbba.bundles[0] and 0 not in cbba.paths[0]
+    assert cbba.z[0].get(0) is None

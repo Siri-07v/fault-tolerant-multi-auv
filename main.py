@@ -824,6 +824,8 @@ def main():
 
         # 4b — AMVs that just went Idle with no remaining tasks → Patrol
         for amv in amvs:
+            if decentralized and amv.energy <= 0.0:
+                continue
             if getattr(amv, 'paused_until_timestep', 0) > t:
                 continue
             has_task = (amv.local_active_tid is not None) if decentralized else (amv.assigned_task is not None)
@@ -855,6 +857,9 @@ def main():
 
         # 4c — Forced patrol for stuck AMVs (idle/assignment >8 steps)
         for amv in amvs:
+            if decentralized and amv.energy <= 0.0:
+                amv_idle_counter[amv.amv_id] = 0
+                continue
             has_task = (amv.local_active_tid is not None) if decentralized else (amv.assigned_task is not None)
             if amv.fsm_state in (config.FSM_IDLE, config.FSM_ASSIGNMENT) and not has_task:
                 amv_idle_counter[amv.amv_id] += 1

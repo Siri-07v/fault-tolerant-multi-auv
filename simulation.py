@@ -2079,7 +2079,10 @@ class AMV:
             coord_seq = int(cseq_raw)
 
             # Common Step 6 Recovery Barrier predicate
-            barrier_enabled = bool(getattr(config, "COORD_RECOVERY_BARRIER_ENABLED", True))
+            barrier_enabled = (
+                bool(getattr(config, "REACHABILITY_COORD_ENABLED", False))
+                and bool(getattr(config, "COORD_RECOVERY_BARRIER_ENABLED", True))
+            )
             rec = self.neighbor_reachability.get(origin_id)
             is_pre_barrier = (
                 barrier_enabled
@@ -2345,7 +2348,10 @@ class AMV:
         return changed, preemption_needed
 
     def __repr__(self):
-        task_id = self.assigned_task.task_id if self.assigned_task else None
+        if getattr(config, "DECENTRALIZED_COORD_ENABLED", False):
+            task_id = self.local_active_tid
+        else:
+            task_id = self.assigned_task.task_id if self.assigned_task else None
         return (f"AMV(id={self.amv_id}, fsm={self.fsm_state}, "
                 f"pos=({self.position[0]:.0f},{self.position[1]:.0f}), "
                 f"energy={self.energy:.1f}, fault={self.fault_state}, "
