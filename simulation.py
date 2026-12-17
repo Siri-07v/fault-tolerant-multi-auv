@@ -7,7 +7,7 @@ import math
 import os
 import pickle
 import random
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Optional
 import numpy as np
@@ -191,6 +191,67 @@ def build_mission_manifest(tasks) -> tuple:
     return tuple(TaskSpec.from_task(t) for t in real_tasks)
 
 
+@dataclass
+class LocalTaskView:
+    """Read-only per-AMV projected view of a single task derived from TaskKnowledge."""
+
+    tid: int
+    position: tuple
+    priority_weight: float
+    arrival_order: int
+    status: str
+    assigned_to: Optional[int]
+    winning_slot: Optional[OwnerSlot]
+    waiting_time: int
+    is_dummy: bool = False
+
+    @property
+    def task_id(self) -> int:
+        return self.tid
+
+
+def derive_local_task_view(tk: TaskKnowledge) -> tuple:
+    """
+    Deterministically project `(effective_status, effective_owner, winning_slot)`
+    strictly from one AMV's local `TaskKnowledge` record:
+      completed > serving > claimed > unassigned
+    """
+    if tk.completions:
+        completer = min(
+            tk.completions,
+            key=lambda ev: (int(ev.completed_at), int(ev.completed_by), str(ev.event_id)),
+        )
+        return ("completed", int(completer.completed_by), None)
+
+    serving_slots = [
+        slot for slot in tk.claims_by_amv.values()
+        if slot is not None and slot.status == "serving"
+    ]
+    if serving_slots:
+        winner = min(
+            serving_slots,
+            key=lambda s: (
+                int(s.serving_started_at if s.serving_started_at is not None else s.updated_at),
+                int(s.remaining_dwell_est),
+                int(s.amv_id),
+            ),
+        )
+        return ("serving", int(winner.amv_id), winner)
+
+    claimed_slots = [
+        slot for slot in tk.claims_by_amv.values()
+        if slot is not None and slot.status == "claimed"
+    ]
+    if claimed_slots:
+        winner = min(
+            claimed_slots,
+            key=lambda s: (-float(s.bid_value), int(s.claimed_at), int(s.amv_id)),
+        )
+        return ("claimed", int(winner.amv_id), winner)
+
+    return ("unassigned", None, None)
+
+
 # ─── AMV ────────────────────────────────────────────────────────────────────────
 
 class AMV:
@@ -267,6 +328,25 @@ class AMV:
         self.local_connectivity_state = "NO_PEERS_DISCOVERED"
         self.startup_isolated = False
 
+        # ── Stage 2C-3: Decentralized execution & coordination state ──────
+        self.local_active_tid = None
+        self.local_current_bid = 0.0
+        self.local_task_waiting_time = {}
+        self.rebid_cooldown_until = {}
+        self.recovery_barrier_ts = {}
+        self._coord_seq_tx = {}
+        self._last_coord_seq_rx = {}
+        self._seen_coord_message_ids = set()
+        self.local_coord_inbox = []
+        self._pending_cbba_snapshot = {}
+        self._serving_fault_flag = False
+        self._pending_exec_outbound = []
+        self._pending_trust_release_descriptors = []
+        self._last_completed_event = None
+        self.coord_diagnostics = defaultdict(int)
+        from symbolic_rules import SymbolicRuleEngine
+        self.rule_engine = SymbolicRuleEngine()
+
     # ── Properties ──────────────────────────────────────────────────────────
 
     @property
@@ -311,8 +391,9 @@ class AMV:
         """Reaching → Serving (position reached, start dwell timer)."""
         self.transition_to(config.FSM_SERVING, reason=reason, timestep=timestep)
         self.dwell_timer = config.TASK_DWELL_TIME
-        if self.assigned_task is not None:
-            self.assigned_task._had_fault_during_serving = (self.fault_state != "normal")
+        self._serving_fault_flag = (self.fault_state != "normal")
+        if not getattr(config, "DECENTRALIZED_COORD_ENABLED", False) and self.assigned_task is not None:
+            self.assigned_task._had_fault_during_serving = self._serving_fault_flag
 
     def enter_idle(self, reason="no_task_or_paused", timestep=None):
         """Enter Idle state (dummy task or paused by Algorithm 1)."""
@@ -321,6 +402,19 @@ class AMV:
     def enter_patrol(self, all_tasks=None, tasks=None, reason="patrol_orbit", timestep=None):
         """Enter Patrol state — move toward unassigned tasks."""
         self.transition_to(config.FSM_PATROL, reason=reason, timestep=timestep)
+        if getattr(config, "DECENTRALIZED_COORD_ENABLED", False):
+            self._patrol_tasks = []
+            t_cur = timestep if timestep is not None else getattr(self, "_current_timestep", 0)
+            unassigned = self.get_local_unassigned_task_views(current_timestep=int(t_cur))
+            if unassigned:
+                nearest = min(
+                    unassigned,
+                    key=lambda tv: np.linalg.norm(self.position - np.asarray(tv.position, dtype=np.float64)),
+                )
+                self.patrol_target = np.asarray(nearest.position, dtype=np.float64).copy()
+            else:
+                self.patrol_target = np.array([500.0, 500.0])
+            return
         # Support both kwarg names for backwards compat
         task_list = all_tasks or tasks or []
         self._patrol_tasks = task_list
@@ -582,6 +676,11 @@ class AMV:
         Physics-aware: ocean current drag + pressure-scaled energy cost.
         Also handles Patrol state movement.
         """
+        decentralized = bool(getattr(config, "DECENTRALIZED_COORD_ENABLED", False))
+        if decentralized and self.energy <= 0.0:
+            self.observed_speed = 0.0
+            return
+
         # ── Homing guard — immediately transition to Assignment ─────────────
         if self.fsm_state == config.FSM_HOMING:
             self.enter_assignment()
@@ -595,10 +694,20 @@ class AMV:
         if self.fsm_state != config.FSM_REACHING:
             return
 
-        if self.assigned_task is None or self.assigned_task.status == "completed":
-            return
+        if decentralized:
+            tid = self.local_active_tid
+            if tid is None or tid not in self.local_task_table:
+                return
+            eff_st, _, _ = derive_local_task_view(self.local_task_table[tid])
+            if eff_st == "completed":
+                return
+            target_pos = np.asarray(self.task_specs[tid].position, dtype=np.float64)
+        else:
+            if self.assigned_task is None or self.assigned_task.status == "completed":
+                return
+            target_pos = self.assigned_task.position
 
-        direction = self.assigned_task.position - self.position
+        direction = target_pos - self.position
         dist = np.linalg.norm(direction)
         if dist < 1e-6:
             return
@@ -639,6 +748,10 @@ class AMV:
     def _move_patrol(self, current_timestep):
         """Patrol movement: head toward patrol_target, re-target at 30m."""
         import math
+        decentralized = bool(getattr(config, "DECENTRALIZED_COORD_ENABLED", False))
+        if decentralized and self.energy <= 0.0:
+            self.observed_speed = 0.0
+            return
         patrol_speed = self.speed * config.PATROL_SPEED_FRACTION
 
         target = getattr(self, 'patrol_target', np.array([500.0, 500.0]))
@@ -647,27 +760,48 @@ class AMV:
 
         # When within 30m of target, pick a new unassigned task
         if dist < 30.0:
-            tasks = getattr(self, '_patrol_tasks', [])
-            unassigned = [t for t in tasks
-                          if hasattr(t, 'status') and t.status == 'unassigned'
-                          and not getattr(t, 'is_dummy', False)]
-            if unassigned:
-                nearest = min(unassigned,
-                             key=lambda t: np.linalg.norm(self.position - t.position))
-                self.patrol_target = nearest.position.copy()
-                target = self.patrol_target
-                direction = target - self.position
-                dist = np.linalg.norm(direction)
+            if decentralized:
+                unassigned_views = self.get_local_unassigned_task_views(current_timestep=int(current_timestep))
+                if unassigned_views:
+                    nearest = min(
+                        unassigned_views,
+                        key=lambda tv: np.linalg.norm(self.position - np.asarray(tv.position, dtype=np.float64)),
+                    )
+                    self.patrol_target = np.asarray(nearest.position, dtype=np.float64).copy()
+                    target = self.patrol_target
+                    direction = target - self.position
+                    dist = np.linalg.norm(direction)
+                else:
+                    self._patrol_angle = getattr(self, '_patrol_angle', 0.0) + 0.05
+                    center = np.array([500.0, 500.0])
+                    target = center + config.PATROL_RADIUS * np.array([
+                        math.cos(self._patrol_angle),
+                        math.sin(self._patrol_angle),
+                    ])
+                    direction = target - self.position
+                    dist = np.linalg.norm(direction)
             else:
-                # All tasks assigned — orbit center
-                self._patrol_angle = getattr(self, '_patrol_angle', 0.0) + 0.05
-                center = np.array([500.0, 500.0])
-                target = center + config.PATROL_RADIUS * np.array([
-                    math.cos(self._patrol_angle),
-                    math.sin(self._patrol_angle),
-                ])
-                direction = target - self.position
-                dist = np.linalg.norm(direction)
+                tasks = getattr(self, '_patrol_tasks', [])
+                unassigned = [t for t in tasks
+                              if hasattr(t, 'status') and t.status == 'unassigned'
+                              and not getattr(t, 'is_dummy', False)]
+                if unassigned:
+                    nearest = min(unassigned,
+                                 key=lambda t: np.linalg.norm(self.position - t.position))
+                    self.patrol_target = nearest.position.copy()
+                    target = self.patrol_target
+                    direction = target - self.position
+                    dist = np.linalg.norm(direction)
+                else:
+                    # All tasks assigned — orbit center
+                    self._patrol_angle = getattr(self, '_patrol_angle', 0.0) + 0.05
+                    center = np.array([500.0, 500.0])
+                    target = center + config.PATROL_RADIUS * np.array([
+                        math.cos(self._patrol_angle),
+                        math.sin(self._patrol_angle),
+                    ])
+                    direction = target - self.position
+                    dist = np.linalg.norm(direction)
 
         step = 0.0
         if dist > 1e-6:
@@ -698,27 +832,48 @@ class AMV:
         """
         if self.fsm_state != config.FSM_REACHING:
             return False
-        if self.assigned_task is None or self.assigned_task.status == "completed":
-            return False
 
         t = current_timestep if current_timestep is not None else getattr(self, "_current_timestep", 0)
+        decentralized = bool(getattr(config, "DECENTRALIZED_COORD_ENABLED", False))
+
+        if decentralized:
+            if self.energy <= 0.0:
+                return False
+            tid = self.local_active_tid
+            if tid is None or tid not in self.local_task_table:
+                return False
+            if derive_local_task_view(self.local_task_table[tid])[0] == "completed":
+                return False
+            target_pos = np.asarray(self.task_specs[tid].position, dtype=np.float64)
+            target_id = tid
+        else:
+            if self.assigned_task is None or self.assigned_task.status == "completed":
+                return False
+            target_pos = self.assigned_task.position
+            target_id = self.assigned_task.task_id
 
         # True arrival check — uses real position
-        true_dist = np.linalg.norm(self.position - self.assigned_task.position)
+        true_dist = np.linalg.norm(self.position - target_pos)
+        arrived_reason = None
         if true_dist < config.TASK_COMPLETION_RADIUS:
-            print(f"  [ARRIVED] t={t}: AMV{self.amv_id} reached T{self.assigned_task.task_id} "
+            print(f"  [ARRIVED] t={t}: AMV{self.amv_id} reached T{target_id} "
                   f"true_dist={true_dist:.1f}m "
                   f"dvl_error={self.total_dvl_drift:.1f}m")
-            self.enter_serving(reason=f"arrived_at_task_{self.assigned_task.task_id}", timestep=t)
-            return True
+            arrived_reason = f"arrived_at_task_{target_id}"
+        else:
+            # Navigation: AMV thinks it has arrived via DVL estimate
+            estimated_dist = np.linalg.norm(self.estimated_position - target_pos)
+            if estimated_dist < config.TASK_COMPLETION_RADIUS and true_dist < config.TASK_COMPLETION_RADIUS * 3:
+                print(f"  [ARRIVED-DVL] t={t}: AMV{self.amv_id} T{target_id} "
+                      f"est_dist={estimated_dist:.1f}m true_dist={true_dist:.1f}m "
+                      f"dvl_error={self.total_dvl_drift:.1f}m")
+                arrived_reason = f"arrived_at_task_{target_id}_dvl"
 
-        # Navigation: AMV thinks it has arrived via DVL estimate
-        estimated_dist = np.linalg.norm(self.estimated_position - self.assigned_task.position)
-        if estimated_dist < config.TASK_COMPLETION_RADIUS and true_dist < config.TASK_COMPLETION_RADIUS * 3:
-            print(f"  [ARRIVED-DVL] t={t}: AMV{self.amv_id} T{self.assigned_task.task_id} "
-                  f"est_dist={estimated_dist:.1f}m true_dist={true_dist:.1f}m "
-                  f"dvl_error={self.total_dvl_drift:.1f}m")
-            self.enter_serving(reason=f"arrived_at_task_{self.assigned_task.task_id}_dvl", timestep=t)
+        if arrived_reason is not None:
+            self.enter_serving(reason=arrived_reason, timestep=t)
+            if decentralized:
+                slot = self.record_local_serving(target_id, t, bid_value=self.local_current_bid)
+                self._pending_exec_outbound.append(self.make_task_event_descriptor(target_id, slot, t))
             return True
         return False
 
@@ -733,6 +888,44 @@ class AMV:
 
         t = current_timestep if current_timestep is not None else getattr(self, "_current_timestep", 0)
         self.observed_speed = 0.0  # Stationary on-station during serving
+        decentralized = bool(getattr(config, "DECENTRALIZED_COORD_ENABLED", False))
+
+        if decentralized:
+            if self.energy <= 0.0:
+                return False
+            if self.fault_state != "normal":
+                self._serving_fault_flag = True
+            self.dwell_timer -= 1
+            if self.dwell_timer <= 0:
+                completed_task_id = self.local_active_tid
+                if completed_task_id is not None and completed_task_id in self.local_task_table:
+                    quality = (
+                        "completed_degraded"
+                        if (self._serving_fault_flag or self.fault_state != "normal")
+                        else "completed_clean"
+                    )
+                    self.energy = max(0.0, self.energy - config.ENERGY_TASK_COST)
+                    self.tasks_completed.append(completed_task_id)
+                    ev = self.record_local_completion(completed_task_id, t, quality=quality)
+                    self._last_completed_event = (completed_task_id, ev)
+                    self._pending_exec_outbound.append(
+                        self.make_task_event_descriptor(completed_task_id, ev, t)
+                    )
+                    self.local_active_tid = None
+                    self.local_current_bid = 0.0
+                    self._serving_fault_flag = False
+                    print(
+                        f"  [TASK COMPLETED] t={t}: AMV{self.amv_id} completed T{completed_task_id} "
+                        f"(quality={quality}, fault_state={self.fault_state})"
+                    )
+                reason_str = (
+                    f"task_{completed_task_id}_completed"
+                    if completed_task_id is not None
+                    else "task_completed"
+                )
+                self.enter_assignment(reason=reason_str, timestep=t)
+                return True
+            return False
 
         if self.assigned_task is not None and self.fault_state != "normal":
             self.assigned_task._had_fault_during_serving = True
@@ -792,6 +985,8 @@ class AMV:
     # ── Reallocation check (legacy, still used) ──────────────────────────────
 
     def should_reallocate(self):
+        if getattr(config, "DECENTRALIZED_COORD_ENABLED", False) and self.fsm_state == config.FSM_SERVING:
+            return False
         if config.ALLOCATOR_MODE in ("auction", "vanilla_auction"):
             return (
                 self.energy <= 0.0
@@ -810,8 +1005,16 @@ class AMV:
         Generate a telemetry snapshot strictly from this AMV's own local state.
         """
         self._telemetry_seq += 1
-        task_id = self.assigned_task.task_id if self.assigned_task is not None else None
-        task_status = self.assigned_task.status if self.assigned_task is not None else None
+        if getattr(config, "DECENTRALIZED_COORD_ENABLED", False):
+            task_id = self.local_active_tid
+            if task_id is not None and task_id in self.local_task_table:
+                eff_st, _, _ = derive_local_task_view(self.local_task_table[task_id])
+                task_status = eff_st
+            else:
+                task_status = None
+        else:
+            task_id = self.assigned_task.task_id if self.assigned_task is not None else None
+            task_status = self.assigned_task.status if self.assigned_task is not None else None
         if len(self.trajectory) >= 2:
             vel = self.trajectory[-1] - self.trajectory[-2]
             vel_vec = [float(vel[0]), float(vel[1])]
@@ -1045,6 +1248,11 @@ class AMV:
                 else:
                     rec.state = "SUSPECT"
                 rec.last_state_change_timestep = recv_t
+                self.recovery_barrier_ts[sid] = recv_t
+                pending = self._pending_cbba_snapshot.get(sid)
+                if pending is not None and int(pending["created_at"]) < recv_t:
+                    del self._pending_cbba_snapshot[sid]
+                    self.coord_diagnostics["cbba_incomplete_expired_count"] += 1
         elif rec.state == "SUSPECT":
             if (
                 rec.consecutive_recent_receipts >= rec_streak
@@ -1249,6 +1457,21 @@ class AMV:
                 claims_by_amv={aid: None for aid in range(peer_count)},
                 fenced_up_to_seq={aid: 0 for aid in range(peer_count)},
             )
+        self.local_active_tid = None
+        self.local_current_bid = 0.0
+        self.local_task_waiting_time = {tid: 0 for tid in self.local_task_table}
+        self.rebid_cooldown_until = {}
+        self.recovery_barrier_ts = {}
+        self._coord_seq_tx = {}
+        self._last_coord_seq_rx = {}
+        self._seen_coord_message_ids = set()
+        self.local_coord_inbox = []
+        self._pending_cbba_snapshot = {}
+        self._serving_fault_flag = False
+        self._pending_exec_outbound = []
+        self._pending_trust_release_descriptors = []
+        self._last_completed_event = None
+        self.coord_diagnostics = defaultdict(int)
 
     def next_task_author_seq(self, tid: int) -> int:
         """Advance and return this AMV's monotonic single-writer sequence for tid."""
@@ -1374,6 +1597,752 @@ class AMV:
         """Return an independent copy of this AMV's local knowledge for tid."""
         tk = self.local_task_table.get(tid)
         return tk.clone() if tk is not None else None
+
+    # ── Stage 2C-3: Epistemic Peer View, Local Projections & Coord Validation ──
+
+    def tick_local_task_waiting(self):
+        """Increment per-AMV local waiting counters for locally unassigned tasks."""
+        for tid, tk in self.local_task_table.items():
+            eff_st, _, _ = derive_local_task_view(tk)
+            if eff_st == "unassigned":
+                self.local_task_waiting_time[tid] = int(self.local_task_waiting_time.get(tid, 0)) + 1
+
+    def get_local_task_view(self, tid: int) -> LocalTaskView:
+        """Return an immutable LocalTaskView projected strictly from local_task_table."""
+        tk = self.local_task_table[int(tid)]
+        eff_st, eff_own, eff_slot = derive_local_task_view(tk)
+        return LocalTaskView(
+            tid=int(tid),
+            position=tk.spec.position,
+            priority_weight=float(tk.spec.priority_weight),
+            arrival_order=int(tk.spec.arrival_order),
+            status=str(eff_st),
+            assigned_to=eff_own,
+            winning_slot=eff_slot.clone() if eff_slot is not None else None,
+            waiting_time=int(self.local_task_waiting_time.get(int(tid), 0)),
+        )
+
+    def get_local_unassigned_task_views(self, current_timestep: int = 0) -> list:
+        """Return locally unassigned task views not currently in per-task rebid cooldown."""
+        t_cur = int(current_timestep)
+        out = []
+        for tid in sorted(self.local_task_table.keys()):
+            if int(self.rebid_cooldown_until.get(tid, -1)) > t_cur:
+                continue
+            tv = self.get_local_task_view(tid)
+            if tv.status == "unassigned":
+                out.append(tv)
+        return out
+
+    def get_local_non_completed_task_views(self) -> list:
+        """Return read-only views for all locally non-completed tasks."""
+        out = []
+        for tid in sorted(self.local_task_table.keys()):
+            tv = self.get_local_task_view(tid)
+            if tv.status != "completed":
+                out.append(tv)
+        return out
+
+    def get_local_remaining_task_count(self) -> int:
+        """Return number of locally non-completed tasks."""
+        return sum(
+            1 for tk in self.local_task_table.values()
+            if derive_local_task_view(tk)[0] != "completed"
+        )
+
+    def build_local_epistemic_peer_view(self, current_timestep: int) -> dict:
+        """
+        Synthesize strictly local peer knowledge from `neighbor_reachability`
+        and `neighbor_telemetry` without accessing comms or sibling AMVs.
+        """
+        t_cur = int(current_timestep)
+        self.refresh_telemetry_staleness(t_cur)
+        staleness_window = int(getattr(config, "TELEMETRY_STALENESS_WINDOW", 10))
+
+        live_fresh_peers = {}
+        live_stale_peers = set()
+        reachable_peers = set()
+        suspect_peers = set()
+        unreachable_peers = set()
+        component_peers = set()
+        active_ewmas = []
+
+        for nid in sorted(self.neighbor_reachability.keys()):
+            rec = self.neighbor_reachability[nid]
+            if rec.state == "REACHABLE":
+                reachable_peers.add(nid)
+                component_peers.add(nid)
+                active_ewmas.append(float(rec.link_quality_ewma))
+                tel_entry = self.neighbor_telemetry.get(nid)
+                if (
+                    tel_entry is not None
+                    and not bool(tel_entry.get("is_stale", True))
+                    and int(tel_entry.get("age", staleness_window + 1)) <= staleness_window
+                ):
+                    live_fresh_peers[nid] = copy.deepcopy(tel_entry["telemetry"])
+                else:
+                    live_stale_peers.add(nid)
+            elif rec.state == "SUSPECT":
+                suspect_peers.add(nid)
+                component_peers.add(nid)
+                active_ewmas.append(float(rec.link_quality_ewma))
+            elif rec.state == "UNREACHABLE":
+                unreachable_peers.add(nid)
+
+        min_ewma = min(active_ewmas) if active_ewmas else 1.0
+        return {
+            "live_fresh_peers": live_fresh_peers,
+            "live_stale_peers": live_stale_peers,
+            "reachable_peers": reachable_peers,
+            "suspect_peers": suspect_peers,
+            "unreachable_peers": unreachable_peers,
+            "component_peers": component_peers,
+            "min_active_ewma": float(min_ewma),
+            "local_connectivity_state": str(self.local_connectivity_state),
+            "is_locally_partitioned": self.is_locally_partitioned(),
+            "is_locally_isolated": self.is_locally_isolated(),
+            "startup_isolated": bool(self.startup_isolated),
+        }
+
+    def next_coord_seq_tx(self, msg_type: str, tid_or_minus1: int) -> int:
+        """Advance and return monotonic outbound coord_seq for (msg_type, tid_or_minus1)."""
+        key = (str(msg_type), int(tid_or_minus1))
+        nxt = int(self._coord_seq_tx.get(key, 0)) + 1
+        self._coord_seq_tx[key] = nxt
+        return nxt
+
+    def commit_local_claim(self, tid: int, bid_value: float, current_timestep: int) -> OwnerSlot:
+        """Commit a local ownership claim and enter FSM_REACHING without reading shared Task."""
+        tid_i = int(tid)
+        if derive_local_task_view(self.local_task_table[tid_i])[0] == "completed":
+            raise ValueError(f"AMV{self.amv_id} cannot claim already completed T{tid_i}")
+        slot = self.record_local_claim(tid_i, bid_value, int(current_timestep))
+        self.local_active_tid = tid_i
+        self.local_current_bid = float(slot.bid_value)
+        self.enter_reaching(reason=f"local_claim_T{tid_i}", timestep=int(current_timestep))
+        return slot
+
+    def release_current_task_local(
+        self,
+        current_timestep: int,
+        reason: str = "released",
+        set_cooldown: bool = False,
+        next_fsm: Optional[str] = None,
+    ) -> Optional[OwnerSlot]:
+        """Release this AMV's local_active_tid cleanly inside local_task_table."""
+        tid = self.local_active_tid
+        if tid is None:
+            return None
+        t_cur = int(current_timestep)
+        slot = self.record_local_release(tid, t_cur, bid_value=self.local_current_bid)
+        self.local_active_tid = None
+        self.local_current_bid = 0.0
+        self._serving_fault_flag = False
+        if set_cooldown:
+            backoff = int(getattr(config, "RECOVERY_BACKOFF_BASE", 10))
+            self.rebid_cooldown_until[int(tid)] = t_cur + backoff
+        target_fsm = config.FSM_ASSIGNMENT if next_fsm is None else next_fsm
+        if target_fsm == config.FSM_IDLE:
+            self.enter_idle(reason=reason, timestep=t_cur)
+        elif target_fsm == config.FSM_ASSIGNMENT:
+            self.enter_assignment(reason=reason, timestep=t_cur)
+        return slot
+
+    def make_auction_descriptor(self, tid: int, bid_value: float, current_timestep: int) -> dict:
+        """Build a 1-hop outbound auction bid descriptor."""
+        tid_i = int(tid)
+        t_cur = int(current_timestep)
+        seq = self.next_coord_seq_tx("auction", tid_i)
+        return {
+            "sender_id": int(self.amv_id),
+            "target_id": None,
+            "message_type": "auction",
+            "payload": {
+                "type": "auction",
+                "action": "bid",
+                "amv_id": int(self.amv_id),
+                "task_id": tid_i,
+                "bid_value": normalize_float(bid_value),
+                "coord_seq": int(seq),
+                "created_at": t_cur,
+                "hop_count": 0,
+            },
+            "size_bits": int(getattr(config, "AUCTION_MSG_BITS", 512)),
+            "ttl_steps": int(getattr(config, "NEGOTIATION_TTL_STEPS", 10)),
+        }
+
+    def make_auction_withdraw_descriptor(
+        self, tid: int, pre_withdraw_floor: float, current_timestep: int
+    ) -> dict:
+        """Build a 1-hop outbound auction withdraw descriptor sharing ("auction", tid) stream."""
+        tid_i = int(tid)
+        t_cur = int(current_timestep)
+        seq = self.next_coord_seq_tx("auction", tid_i)
+        return {
+            "sender_id": int(self.amv_id),
+            "target_id": None,
+            "message_type": "auction",
+            "payload": {
+                "type": "auction",
+                "action": "withdraw",
+                "amv_id": int(self.amv_id),
+                "task_id": tid_i,
+                "pre_withdraw_floor": normalize_float(pre_withdraw_floor),
+                "coord_seq": int(seq),
+                "created_at": t_cur,
+                "hop_count": 0,
+            },
+            "size_bits": int(getattr(config, "AUCTION_MSG_BITS", 512)),
+            "ttl_steps": int(getattr(config, "NEGOTIATION_TTL_STEPS", 10)),
+        }
+
+    def make_outbid_descriptor(
+        self, target_amv_id: int, tid: int, bid_value: float, current_timestep: int
+    ) -> dict:
+        """Build a unicast 1-hop outbound outbid descriptor (`winner_id == sender_id`)."""
+        tid_i = int(tid)
+        t_cur = int(current_timestep)
+        seq = self.next_coord_seq_tx("outbid", tid_i)
+        return {
+            "sender_id": int(self.amv_id),
+            "target_id": int(target_amv_id),
+            "message_type": "outbid",
+            "payload": {
+                "type": "outbid",
+                "task_id": tid_i,
+                "winner_id": int(self.amv_id),
+                "target_amv_id": int(target_amv_id),
+                "bid_value": normalize_float(bid_value),
+                "coord_seq": int(seq),
+                "created_at": t_cur,
+                "hop_count": 0,
+                "message_priority": "critical",
+            },
+            "size_bits": int(getattr(config, "AUCTION_MSG_BITS", 512)),
+            "ttl_steps": int(getattr(config, "NEGOTIATION_TTL_STEPS", 10)),
+        }
+
+    def make_task_event_descriptor(
+        self,
+        tid: int,
+        slot_or_ev,
+        current_timestep: int,
+        release_floor_price: float = 0.0,
+    ) -> dict:
+        """Build a 1-hop broadcast `task_event` descriptor from an OwnerSlot or CompletionEvent."""
+        tid_i = int(tid)
+        t_cur = int(current_timestep)
+        seq = self.next_coord_seq_tx("task_event", tid_i)
+        if isinstance(slot_or_ev, CompletionEvent):
+            payload = {
+                "type": "task_event",
+                "amv_id": int(self.amv_id),
+                "task_id": tid_i,
+                "status": "completed",
+                "coord_seq": int(seq),
+                "created_at": t_cur,
+                "hop_count": 0,
+                "message_priority": "critical",
+                "completion_event": {
+                    "event_id": str(slot_or_ev.event_id),
+                    "completed_by": int(slot_or_ev.completed_by),
+                    "completed_at": int(slot_or_ev.completed_at),
+                    "quality": str(slot_or_ev.quality),
+                    "completion_sig": slot_or_ev.completion_sig,
+                },
+            }
+        else:
+            slot = slot_or_ev
+            payload = {
+                "type": "task_event",
+                "amv_id": int(self.amv_id),
+                "task_id": tid_i,
+                "status": str(slot.status),
+                "coord_seq": int(seq),
+                "created_at": t_cur,
+                "hop_count": 0,
+                "release_floor_price": normalize_float(release_floor_price),
+                "slot_dict": {
+                    "amv_id": int(slot.amv_id),
+                    "seq": int(slot.seq),
+                    "status": str(slot.status),
+                    "bid_value": normalize_float(slot.bid_value),
+                    "claimed_at": int(slot.claimed_at),
+                    "lease_expires_at": int(slot.lease_expires_at),
+                    "serving_started_at": None if slot.serving_started_at is None else int(slot.serving_started_at),
+                    "remaining_dwell_est": int(slot.remaining_dwell_est),
+                    "updated_at": int(slot.updated_at),
+                },
+            }
+            if slot.status == "serving":
+                payload["message_priority"] = "critical"
+        return {
+            "sender_id": int(self.amv_id),
+            "target_id": None,
+            "message_type": "task_event",
+            "payload": payload,
+            "size_bits": int(getattr(config, "TASK_EVENT_MSG_BITS", 512)),
+            "ttl_steps": int(getattr(config, "NEGOTIATION_TTL_STEPS", 10)),
+        }
+
+    def cleanup_expired_cbba_buffers(self, current_timestep: int):
+        """Purge expired, barrier-stale, or UNREACHABLE incomplete CBBA snapshot buffers."""
+        t_cur = int(current_timestep)
+        buf_ttl = int(getattr(config, "CBBA_CHUNK_BUFFER_TTL_STEPS", 14))
+        for origin_id in list(self._pending_cbba_snapshot.keys()):
+            pending = self._pending_cbba_snapshot[origin_id]
+            age_expired = (t_cur - int(pending["first_rx_ts"])) > buf_ttl
+            env_expired = (
+                pending.get("max_expires_at") is not None
+                and t_cur > int(pending["max_expires_at"])
+            )
+            rec = self.neighbor_reachability.get(origin_id)
+            unreach = (rec is not None and rec.state == "UNREACHABLE")
+            barrier_stale = int(pending["created_at"]) < int(self.recovery_barrier_ts.get(origin_id, 0))
+            if age_expired or env_expired or unreach or barrier_stale:
+                del self._pending_cbba_snapshot[origin_id]
+                self.coord_diagnostics["cbba_incomplete_expired_count"] += 1
+
+    @staticmethod
+    def _is_non_bool_int(val) -> bool:
+        return not isinstance(val, bool) and isinstance(val, int)
+
+    def _validate_cbba_chunk_schema(self, payload: dict, origin_id: int) -> Optional[dict]:
+        """Validate CBBA snapshot/chunk payload limits and return normalized entries, or None."""
+        max_chunks = int(getattr(config, "MAX_CBBA_CHUNKS", 255))
+        max_amv_id = int(getattr(config, "MAX_AMV_ID", 15))
+        max_task_id = int(getattr(config, "MAX_TASK_ID", 255))
+        if not (0 <= origin_id <= max_amv_id):
+            return None
+
+        snapshot_seq_raw = payload.get("snapshot_seq", payload.get("coord_seq"))
+        chunk_idx = payload.get("chunk_idx", 0)
+        num_chunks = payload.get("num_chunks", 1)
+        if not (
+            self._is_non_bool_int(snapshot_seq_raw)
+            and self._is_non_bool_int(chunk_idx)
+            and self._is_non_bool_int(num_chunks)
+        ):
+            return None
+        if not (1 <= int(num_chunks) <= max_chunks) or not (0 <= int(chunk_idx) < int(num_chunks)):
+            return None
+
+        s_raw = payload.get("s")
+        if not isinstance(s_raw, dict):
+            return None
+        s_norm = {}
+        for k_raw, v_raw in s_raw.items():
+            try:
+                k_int = int(k_raw) if not isinstance(k_raw, bool) else -1
+            except (TypeError, ValueError):
+                return None
+            if k_int < 0 or not self._is_non_bool_int(v_raw) or int(v_raw) < 0:
+                return None
+            s_norm[k_int] = int(v_raw)
+
+        norm_entries = []
+        if "entries" in payload:
+            entries_raw = payload.get("entries")
+            if not isinstance(entries_raw, (list, tuple)):
+                return None
+            for item in entries_raw:
+                if not isinstance(item, (list, tuple)) or len(item) != 3:
+                    return None
+                tid_raw, bid_raw, win_raw = item
+                if not self._is_non_bool_int(tid_raw):
+                    return None
+                tid_i = int(tid_raw)
+                if not (0 <= tid_i <= max_task_id) or tid_i not in self.local_task_table:
+                    return None
+                try:
+                    bid_f = normalize_float(bid_raw)
+                except ValueError:
+                    return None
+                if win_raw is None:
+                    win_i = None
+                elif self._is_non_bool_int(win_raw) and 0 <= int(win_raw) <= max_amv_id:
+                    win_i = int(win_raw)
+                else:
+                    return None
+                norm_entries.append((tid_i, bid_f, win_i))
+        else:
+            y_raw = payload.get("y")
+            z_raw = payload.get("z")
+            if not isinstance(y_raw, dict) or not isinstance(z_raw, dict):
+                return None
+            for k_raw, w_raw in z_raw.items():
+                try:
+                    tid_i = int(k_raw) if not isinstance(k_raw, bool) else -1
+                except (TypeError, ValueError):
+                    return None
+                if not (0 <= tid_i <= max_task_id) or tid_i not in self.local_task_table:
+                    return None
+                if w_raw is None:
+                    continue
+                if not self._is_non_bool_int(w_raw) or not (0 <= int(w_raw) <= max_amv_id):
+                    return None
+                b_raw = y_raw.get(str(tid_i), y_raw.get(tid_i, 0.0))
+                try:
+                    bid_f = normalize_float(b_raw)
+                except ValueError:
+                    return None
+                norm_entries.append((tid_i, bid_f, int(w_raw)))
+
+        return {
+            "snapshot_seq": int(snapshot_seq_raw),
+            "chunk_idx": int(chunk_idx),
+            "num_chunks": int(num_chunks),
+            "entries": norm_entries,
+            "s": s_norm,
+            "timestamp": int(payload.get("timestamp", payload["created_at"])),
+        }
+
+    def ingest_coord_envelopes(self, envelopes: list, current_timestep: int) -> list:
+        """
+        Execute the 6+1 step ingress pipeline (`AMV` side of Stage 2C-3):
+          1. Ownership & non-self
+          2. HMAC checksum & TTL expiration
+          3. Envelope message_id deduplication
+          4. Direct 1-hop origin identity & no-relay check (incl. verified outbid origin)
+          5. Type-specific schema, per-(origin, mtype, tid) or (origin, 'cbba', -1) watermark
+          6. Recovery barrier (bypassed strictly for monotone CompletionEvent)
+          7. Bounded atomic CBBA chunk assembly before admitting to local_coord_inbox
+        """
+        from security.message_integrity import MessageIntegrityVerifier
+
+        t_cur = int(current_timestep)
+        self.cleanup_expired_cbba_buffers(t_cur)
+        accepted = []
+
+        for env in envelopes:
+            payload = getattr(env, "payload", None)
+            mtype = getattr(env, "message_type", None)
+            sender_id = getattr(env, "sender_id", None)
+            receiver_id = getattr(env, "receiver_id", None)
+            msg_id = getattr(env, "message_id", None)
+            expires_at = getattr(env, "expires_at", None)
+
+            # Step 1: Ownership & Non-Self
+            if (
+                not self._is_non_bool_int(receiver_id)
+                or int(receiver_id) != int(self.amv_id)
+                or not isinstance(payload, dict)
+                or mtype not in ("auction", "outbid", "task_event", "cbba")
+                or payload.get("type") != mtype
+                or not self._is_non_bool_int(sender_id)
+                or int(sender_id) == int(self.amv_id)
+                or not isinstance(msg_id, str)
+                or not msg_id.strip()
+            ):
+                self.coord_diagnostics["invalid_ownership_drops"] += 1
+                continue
+
+            # Step 2: HMAC integrity & TTL
+            if not MessageIntegrityVerifier.verify_checksum(payload):
+                self.coord_diagnostics["checksum_invalid_drops"] += 1
+                continue
+            if getattr(config, "MESSAGE_TTL_ENABLED", False) and expires_at is not None and t_cur > int(expires_at):
+                self.coord_diagnostics["expired_drops"] += 1
+                continue
+
+            # Step 3: Envelope message_id dedup
+            if msg_id in self._seen_coord_message_ids:
+                self.coord_diagnostics["duplicate_msg_id_drops"] += 1
+                continue
+
+            # Step 4: Direct-neighbor origin identity & no-relay
+            origin_raw = payload.get("winner_id") if mtype == "outbid" else payload.get("amv_id")
+            hop_raw = payload.get("hop_count", 0)
+            if (
+                not self._is_non_bool_int(origin_raw)
+                or not self._is_non_bool_int(hop_raw)
+                or int(origin_raw) != int(sender_id)
+                or int(hop_raw) != 0
+                or int(origin_raw) == int(self.amv_id)
+            ):
+                self.coord_diagnostics["relayed_not_permitted_drops"] += 1
+                continue
+            origin_id = int(origin_raw)
+
+            created_raw = payload.get("created_at")
+            cseq_raw = payload.get("coord_seq")
+            if (
+                not self._is_non_bool_int(created_raw)
+                or not self._is_non_bool_int(cseq_raw)
+                or int(created_raw) < 0
+                or int(created_raw) > t_cur
+                or int(cseq_raw) < 1
+            ):
+                self.coord_diagnostics["schema_invalid_drops"] += 1
+                continue
+            created_at = int(created_raw)
+            coord_seq = int(cseq_raw)
+
+            # Common Step 6 Recovery Barrier predicate
+            barrier_enabled = bool(getattr(config, "COORD_RECOVERY_BARRIER_ENABLED", True))
+            rec = self.neighbor_reachability.get(origin_id)
+            is_pre_barrier = (
+                barrier_enabled
+                and (
+                    created_at < int(self.recovery_barrier_ts.get(origin_id, 0))
+                    or (rec is not None and rec.state == "UNREACHABLE" and created_at < int(rec.last_state_change_timestep))
+                )
+            )
+
+            # Type-specific Step 5 & 6
+            if mtype == "cbba":
+                parsed = self._validate_cbba_chunk_schema(payload, origin_id)
+                if parsed is None or parsed["snapshot_seq"] != coord_seq:
+                    self.coord_diagnostics["schema_invalid_drops"] += 1
+                    continue
+                snapshot_seq = parsed["snapshot_seq"]
+                wm_key = (origin_id, "cbba", -1)
+                if snapshot_seq <= int(self._last_coord_seq_rx.get(wm_key, 0)):
+                    self.coord_diagnostics["out_of_order_coord_seq_drops"] += 1
+                    continue
+                if is_pre_barrier:
+                    self.coord_diagnostics["stale_pre_recovery_drops"] += 1
+                    continue
+
+                self._seen_coord_message_ids.add(msg_id)
+                num_chunks = parsed["num_chunks"]
+                chunk_idx = parsed["chunk_idx"]
+
+                if num_chunks == 1:
+                    if origin_id in self._pending_cbba_snapshot:
+                        del self._pending_cbba_snapshot[origin_id]
+                        self.coord_diagnostics["cbba_incomplete_superseded_count"] += 1
+                    y_full = {int(tid): float(bid) for (tid, bid, win) in parsed["entries"] if win is not None}
+                    z_full = {int(tid): int(win) for (tid, bid, win) in parsed["entries"] if win is not None}
+                    self._last_coord_seq_rx[wm_key] = snapshot_seq
+                    assembled = {
+                        "type": "cbba",
+                        "amv_id": origin_id,
+                        "timestamp": parsed["timestamp"],
+                        "created_at": created_at,
+                        "coord_seq": snapshot_seq,
+                        "snapshot_seq": snapshot_seq,
+                        "y": y_full,
+                        "z": z_full,
+                        "s": parsed["s"],
+                        "hop_count": 0,
+                    }
+                    self.local_coord_inbox.append(assembled)
+                    accepted.append(assembled)
+                else:
+                    pending = self._pending_cbba_snapshot.get(origin_id)
+                    if pending is not None and snapshot_seq < int(pending["snapshot_seq"]):
+                        self.coord_diagnostics["out_of_order_coord_seq_drops"] += 1
+                        continue
+                    if pending is not None and snapshot_seq > int(pending["snapshot_seq"]):
+                        del self._pending_cbba_snapshot[origin_id]
+                        self.coord_diagnostics["cbba_incomplete_superseded_count"] += 1
+                        pending = None
+                    if pending is None:
+                        pending = {
+                            "snapshot_seq": snapshot_seq,
+                            "created_at": created_at,
+                            "timestamp": parsed["timestamp"],
+                            "num_chunks": num_chunks,
+                            "first_rx_ts": t_cur,
+                            "max_expires_at": None if expires_at is None else int(expires_at),
+                            "chunks": {},
+                            "s": copy.deepcopy(parsed["s"]),
+                        }
+                        self._pending_cbba_snapshot[origin_id] = pending
+                    if num_chunks != int(pending["num_chunks"]):
+                        self.coord_diagnostics["schema_invalid_drops"] += 1
+                        continue
+                    if chunk_idx in pending["chunks"]:
+                        self.coord_diagnostics["cbba_duplicate_chunk_ignored"] += 1
+                        continue
+                    pending["chunks"][chunk_idx] = parsed["entries"]
+                    if expires_at is not None:
+                        cur_exp = pending["max_expires_at"]
+                        pending["max_expires_at"] = int(expires_at) if cur_exp is None else min(int(cur_exp), int(expires_at))
+                    if chunk_idx == 0:
+                        pending["s"] = copy.deepcopy(parsed["s"])
+
+                    if len(pending["chunks"]) == num_chunks and set(pending["chunks"].keys()) == set(range(num_chunks)):
+                        del self._pending_cbba_snapshot[origin_id]
+                        y_full = {}
+                        z_full = {}
+                        for idx_c in range(num_chunks):
+                            for (tid, bid, win) in pending["chunks"][idx_c]:
+                                if win is not None:
+                                    y_full[int(tid)] = float(bid)
+                                    z_full[int(tid)] = int(win)
+                        self._last_coord_seq_rx[wm_key] = snapshot_seq
+                        assembled = {
+                            "type": "cbba",
+                            "amv_id": origin_id,
+                            "timestamp": int(pending["timestamp"]),
+                            "created_at": int(pending["created_at"]),
+                            "coord_seq": snapshot_seq,
+                            "snapshot_seq": snapshot_seq,
+                            "y": y_full,
+                            "z": z_full,
+                            "s": pending["s"],
+                            "hop_count": 0,
+                        }
+                        self.local_coord_inbox.append(assembled)
+                        accepted.append(assembled)
+                continue
+
+            # Task-scoped frames: auction, outbid, task_event
+            tid_raw = payload.get("task_id")
+            if not self._is_non_bool_int(tid_raw) or int(tid_raw) not in self.local_task_table:
+                self.coord_diagnostics["schema_invalid_drops"] += 1
+                continue
+            tid = int(tid_raw)
+
+            norm_payload = copy.deepcopy(payload)
+            schema_ok = True
+            if mtype == "auction":
+                action = payload.get("action", "bid")
+                if action == "bid":
+                    try:
+                        norm_payload["bid_value"] = normalize_float(payload.get("bid_value"))
+                    except (TypeError, ValueError):
+                        schema_ok = False
+                elif action == "withdraw":
+                    try:
+                        norm_payload["pre_withdraw_floor"] = normalize_float(payload.get("pre_withdraw_floor", 0.0))
+                    except (TypeError, ValueError):
+                        schema_ok = False
+                else:
+                    schema_ok = False
+            elif mtype == "outbid":
+                target_id = payload.get("target_amv_id")
+                if target_id is not None and (not self._is_non_bool_int(target_id) or int(target_id) != int(self.amv_id)):
+                    schema_ok = False
+                else:
+                    try:
+                        norm_payload["bid_value"] = normalize_float(payload.get("bid_value"))
+                    except (TypeError, ValueError):
+                        schema_ok = False
+            elif mtype == "task_event":
+                ev_status = payload.get("status")
+                if ev_status == "completed":
+                    comp = payload.get("completion_event")
+                    if (
+                        not isinstance(comp, dict)
+                        or not isinstance(comp.get("event_id"), str)
+                        or not comp.get("event_id", "").strip()
+                        or not self._is_non_bool_int(comp.get("completed_by"))
+                        or int(comp["completed_by"]) != origin_id
+                        or not self._is_non_bool_int(comp.get("completed_at"))
+                        or int(comp["completed_at"]) < 0
+                        or not isinstance(comp.get("quality"), str)
+                        or not comp["quality"].strip()
+                    ):
+                        schema_ok = False
+                elif ev_status in ("claimed", "serving", "released"):
+                    sd = payload.get("slot_dict")
+                    if (
+                        not isinstance(sd, dict)
+                        or not self._is_non_bool_int(sd.get("amv_id"))
+                        or int(sd["amv_id"]) != origin_id
+                        or not self._is_non_bool_int(sd.get("seq"))
+                        or int(sd["seq"]) < 1
+                        or not self._is_non_bool_int(sd.get("claimed_at"))
+                        or not self._is_non_bool_int(sd.get("lease_expires_at"))
+                        or not self._is_non_bool_int(sd.get("updated_at"))
+                    ):
+                        schema_ok = False
+                    else:
+                        try:
+                            sd_bid = normalize_float(sd.get("bid_value"))
+                            norm_payload["slot_dict"]["bid_value"] = sd_bid
+                            norm_payload["release_floor_price"] = normalize_float(
+                                payload.get("release_floor_price", 0.0)
+                            )
+                        except (TypeError, ValueError):
+                            schema_ok = False
+                else:
+                    schema_ok = False
+
+            if not schema_ok:
+                self.coord_diagnostics["schema_invalid_drops"] += 1
+                continue
+
+            wm_key = (origin_id, mtype, tid)
+            if coord_seq <= int(self._last_coord_seq_rx.get(wm_key, 0)):
+                self.coord_diagnostics["out_of_order_coord_seq_drops"] += 1
+                continue
+
+            monotone_completion = (mtype == "task_event" and payload.get("status") == "completed")
+            if not monotone_completion and is_pre_barrier:
+                self.coord_diagnostics["stale_pre_recovery_drops"] += 1
+                continue
+
+            self._seen_coord_message_ids.add(msg_id)
+            self._last_coord_seq_rx[wm_key] = coord_seq
+            self.local_coord_inbox.append(norm_payload)
+            accepted.append(norm_payload)
+
+        return accepted
+
+    def drain_coord_inbox(self) -> list:
+        """Drain and return all validated inbound coordination messages."""
+        msgs = list(self.local_coord_inbox)
+        self.local_coord_inbox.clear()
+        return msgs
+
+    def ingest_task_event(self, msg: dict, current_timestep: int) -> tuple:
+        """
+        Apply a validated `task_event` message strictly into `self.local_task_table`.
+        Returns `(changed: bool, preemption_needed: bool)`.
+        """
+        tid = int(msg["task_id"])
+        sender_id = int(msg["amv_id"])
+        status = str(msg["status"])
+        tk = self.local_task_table[tid]
+        changed = False
+        preemption_needed = False
+
+        if status == "completed":
+            comp = msg["completion_event"]
+            ev = CompletionEvent(
+                event_id=str(comp["event_id"]),
+                completed_by=int(comp["completed_by"]),
+                completed_at=int(comp["completed_at"]),
+                quality=str(comp["quality"]),
+                completion_sig=comp.get("completion_sig"),
+            )
+            if ev not in tk.completions:
+                tk.completions.add(ev)
+                changed = True
+            if self.local_active_tid == tid and self.fsm_state in (config.FSM_REACHING, config.FSM_SERVING):
+                preemption_needed = True
+            return changed, preemption_needed
+
+        sd = msg["slot_dict"]
+        slot = OwnerSlot(
+            amv_id=int(sd["amv_id"]),
+            seq=int(sd["seq"]),
+            status=str(status),
+            bid_value=normalize_float(sd["bid_value"]),
+            claimed_at=int(sd["claimed_at"]),
+            lease_expires_at=int(sd["lease_expires_at"]),
+            serving_started_at=(
+                None if sd.get("serving_started_at") is None else int(sd["serving_started_at"])
+            ),
+            remaining_dwell_est=int(sd.get("remaining_dwell_est", 0)),
+            updated_at=int(sd["updated_at"]),
+        )
+        fenced_floor = int(tk.fenced_up_to_seq.get(sender_id, 0))
+        cur_slot = tk.claims_by_amv.get(sender_id)
+        cur_seq = int(cur_slot.seq) if cur_slot is not None else 0
+        if slot.seq > max(cur_seq, fenced_floor):
+            tk.claims_by_amv[sender_id] = slot
+            changed = True
+            if self.local_active_tid == tid and self.fsm_state == config.FSM_REACHING:
+                eff_st, eff_own, _ = derive_local_task_view(tk)
+                if eff_st in ("claimed", "serving") and eff_own is not None and eff_own != int(self.amv_id):
+                    preemption_needed = True
+
+        return changed, preemption_needed
 
     def __repr__(self):
         task_id = self.assigned_task.task_id if self.assigned_task else None

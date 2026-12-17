@@ -144,12 +144,137 @@ def _record_telemetry_observability(amvs, timestep, age_samples, stale_ratio_ser
         stale_ratio_series.append(stale_or_missing / total_pairs)
 
 
+def _coord_descriptor_priority(desc: dict) -> int:
+    """Deterministic Stage 2C-3 TX priority ordering across coordination messages."""
+    mtype = desc["message_type"]
+    payload = desc["payload"]
+    if mtype == "task_event":
+        status = payload.get("status")
+        if status == "completed":
+            return 0
+        if status == "serving":
+            return 1
+        if status == "released":
+            return 3
+        if status == "claimed":
+            return 4
+        return 4
+    if mtype == "outbid":
+        return 2
+    if mtype == "auction":
+        return 5
+    if mtype == "cbba":
+        return 6
+    return 7
+
+
+def _dispatch_coord_outbound(comms, outbound_by_amv: dict, current_timestep: int, counters: dict):
+    """
+    Sort outbound coordination descriptors deterministically and transmit via CommsMesh
+    strictly on behalf of AMVs (`comms` never enters allocators or AMV methods).
+    """
+    flat = []
+    for sender_id in sorted(outbound_by_amv.keys()):
+        for desc in outbound_by_amv[sender_id]:
+            d = desc.to_dict() if hasattr(desc, "to_dict") else dict(desc)
+            payload = d["payload"]
+            tid_key = int(payload.get("task_id", -1))
+            tgt_key = -1 if d["target_id"] is None else int(d["target_id"])
+            sort_key = (
+                int(d["sender_id"]),
+                _coord_descriptor_priority(d),
+                str(d["message_type"]),
+                tid_key,
+                tgt_key,
+                int(payload.get("coord_seq", 0)),
+                int(payload.get("chunk_idx", 0)),
+            )
+            flat.append((sort_key, d))
+    flat.sort(key=lambda item: item[0])
+
+    for _, d in flat:
+        sender_id = int(d["sender_id"])
+        target_id = d["target_id"]
+        mtype = str(d["message_type"])
+        payload = d["payload"]
+        size_bits = int(d["size_bits"])
+        ttl_steps = int(d["ttl_steps"])
+        targets = (
+            sorted(comms.graph.neighbors(sender_id))
+            if target_id is None
+            else ([int(target_id)] if comms.graph.has_edge(sender_id, int(target_id)) else [])
+        )
+        counters["descriptors_emitted"] += 1
+        counters[f"type_{mtype}_descriptors"] += 1
+        if mtype == "task_event":
+            counters[f"task_event_{payload.get('status')}_descriptors"] += 1
+
+        for dst in targets:
+            ok = comms.send_message(
+                sender_id,
+                dst,
+                payload,
+                current_timestep,
+                message_type=mtype,
+                size_bits=size_bits,
+                ttl_steps=ttl_steps,
+            )
+            counters["tx_attempts"] += 1
+            counters[f"tx_{mtype}_attempts"] += 1
+            if ok:
+                counters["tx_accepted"] += 1
+            else:
+                counters["tx_dropped"] += 1
+
+
+def _sync_ground_truth_completion(
+    amv,
+    tasks_by_id: dict,
+    consensus,
+    timestep: int,
+    completion_timestamps: dict,
+    physical_completion_events: list,
+    coord_metrics: dict,
+):
+    """Update simulator write-only ground-truth Task sink from local AMV completion events."""
+    comp_record = getattr(amv, "_last_completed_event", None)
+    if comp_record is None:
+        return
+    comp_tid, ev = comp_record
+    amv._last_completed_event = None
+    physical_completion_events.append({
+        "timestep": int(timestep),
+        "task_id": int(comp_tid),
+        "amv_id": int(amv.amv_id),
+        "event_id": str(ev.event_id),
+        "quality": str(ev.quality),
+    })
+    coord_metrics["raw_completion_events"] += 1
+    task_obj = tasks_by_id.get(int(comp_tid))
+    if task_obj is None:
+        return
+    if task_obj.status == "completed":
+        coord_metrics["duplicate_physical_execution_count"] += 1
+        return
+    task_obj.status = "completed"
+    task_obj.assigned_to = int(amv.amv_id)
+    task_obj.completion_quality = str(ev.quality)
+    if int(comp_tid) not in completion_timestamps:
+        completion_timestamps[int(comp_tid)] = int(timestep)
+    consensus.task_completion_log.append({
+        "timestep": int(timestep),
+        "task_id": int(comp_tid),
+        "amv_id": int(amv.amv_id),
+    })
+
+
 def main():
     if (
         getattr(config, "NEIGHBOR_REACHABILITY_ENABLED", False)
         or getattr(config, "DECENTRALIZED_COORD_ENABLED", False)
         or getattr(config, "PARTITION_AWARE_ENABLED", False)
         or getattr(config, "STATE_SYNC_ENABLED", False)
+        or getattr(config, "REACHABILITY_COORD_ENABLED", False)
     ):
         config.validate_stage2c_config()
 
@@ -231,8 +356,9 @@ def main():
                         csv_pool=csv_pool))
     print(f"Created {len(amvs)} AMVs\n")
 
-    # Stage 2C-1: Opt-in per-AMV independent local task knowledge initialization
-    if getattr(config, "LOCAL_TASK_STATE_ENABLED", False) or getattr(config, "DECENTRALIZED_COORD_ENABLED", False):
+    # Stage 2C-1 / 2C-3: Opt-in per-AMV independent local task knowledge initialization
+    decentralized = bool(getattr(config, "DECENTRALIZED_COORD_ENABLED", False))
+    if getattr(config, "LOCAL_TASK_STATE_ENABLED", False) or decentralized:
         mission_manifest = build_mission_manifest(tasks)
         for amv in amvs:
             amv.init_local_task_knowledge(mission_manifest, n_amvs=config.N_AMVS)
@@ -274,6 +400,16 @@ def main():
     energy_snapshots = {}       # {ts: {amv_id: energy}}
     proposal_log = defaultdict(list)  # {amv_id: [(ts, m_p_i)]}
     mt_log = []                 # [(ts, mt)]
+    tasks_by_id = {tk.task_id: tk for tk in tasks if not getattr(tk, "is_dummy", False)}
+    coord_dispatch_counters = defaultdict(int)
+    physical_completion_events = []
+    coord_metrics = {
+        "raw_completion_events": 0,
+        "duplicate_physical_execution_count": 0,
+        "connected_duplicate_claim_steps": 0,
+        "partition_duplicate_claim_steps": 0,
+        "dispatch_counters": coord_dispatch_counters,
+    }
 
     # Bind global transition log and initialize timestep on all AMVs
     for amv in amvs:
@@ -285,14 +421,24 @@ def main():
         amv.compute_availability()
         amv.enter_assignment(reason="sim_start_first_auction", timestep=0)
 
-    consensus.run_auction_round(amvs, tasks, comms, current_timestep=0)
-    print("Initial auction complete.")
-    for a in amvs:
-        tid = a.assigned_task.task_id if a.assigned_task else None
-        print(f"  AMV {a.amv_id} [FSM={a.fsm_state}] → Task {tid}")
+    if decentralized:
+        outbound_t0 = {}
+        for amv in amvs:
+            outbound_t0[amv.amv_id] = consensus.step_async_for_amv(amv, [], 0)
+        _dispatch_coord_outbound(comms, outbound_t0, 0, coord_dispatch_counters)
+        print("Initial decentralized async allocation step (t=0) complete.")
+        for a in amvs:
+            print(f"  AMV {a.amv_id} [FSM={a.fsm_state}] → local_tid={a.local_active_tid}")
+        last_auction_benefit = 0.0
+    else:
+        consensus.run_auction_round(amvs, tasks, comms, current_timestep=0)
+        print("Initial auction complete.")
+        for a in amvs:
+            tid = a.assigned_task.task_id if a.assigned_task else None
+            print(f"  AMV {a.amv_id} [FSM={a.fsm_state}] → Task {tid}")
 
-    # Fix 4: benefit snapshot — hold value constant between auctions
-    last_auction_benefit = consensus.compute_total_benefit(amvs, tasks)
+        # Fix 4: benefit snapshot — hold value constant between auctions
+        last_auction_benefit = consensus.compute_total_benefit(amvs, tasks)
     benefit_snapshot_log = []   # [(ts, held_benefit)]
 
     # Fix 6: trajectory log — per-AMV position at every timestep
@@ -374,81 +520,207 @@ def main():
         for amv in amvs:
             amv._current_timestep = t
 
-        # Process delivered messages at start of step (strictly comms-gated deconfliction & recovery)
-        if getattr(config, "TYPED_INBOX_ENABLED", False):
-            delivered_messages = comms.deliver_messages(t, message_types=("outbid", "deadlock_alert"))
-        else:
-            delivered_messages = comms.deliver_messages(t)
-        
-        # Gossip-style retransmission of pending deadlock alerts
-        if config.ALLOCATOR_MODE == "auction":
-            consensus.process_pending_alerts(comms, t)
-        
-        # 1. Process outbid messages
-        for amv in amvs:
-            payloads = delivered_messages.get(amv.amv_id, [])
-            for payload in payloads:
-                if payload.get("type") == "outbid":
-                    tid = payload["task_id"]
-                    if amv.assigned_task is not None and amv.assigned_task.task_id == tid:
-                        if config.ALLOCATOR_MODE == "vanilla_auction" and getattr(amv, 'task_assigned_duration', 0) > 30:
-                            continue
-                        amv.assigned_task.status = "unassigned"
-                        amv.assigned_task.assigned_to = None
-                        amv.assigned_task = None
-                        amv.enter_idle(reason=f"outbid_by_AMV{payload.get('winner_id')}_for_T{tid}", timestep=t)
-                        print(f"  [OUTBID MESSAGE] t={t}: AMV{amv.amv_id} released T{tid} due to outbid from AMV{payload['winner_id']}")
-
-        # 2. Process deadlock alerts
-        deadlock_alert_recipients = set()
-        for amv_id, payloads in delivered_messages.items():
-            for payload in payloads:
-                if payload.get("type") == "deadlock_alert":
-                    deadlock_alert_recipients.add(amv_id)
-
-        if deadlock_alert_recipients and config.ALLOCATOR_MODE == "auction":
-            consensus.mt = max(0, consensus.mt - 1)
-            paused_ids = consensus.run_pausing_algorithm(amvs, tasks, comms, t)
-            for amv_id in deadlock_alert_recipients:
-                if amv_id in paused_ids:
-                    continue
-                amv = next((a for a in amvs if a.amv_id == amv_id), None)
-                if amv is not None and amv.fsm_state in (config.FSM_REACHING, config.FSM_DEADLOCK):
-                    if amv.assigned_task is not None:
-                        amv.assigned_task.status = "unassigned"
-                        amv.assigned_task.assigned_to = None
-                        amv.assigned_task = None
-                    amv.enter_assignment(reason="deadlock_alert_reset", timestep=t)
-                    print(f"  [DEADLOCK RESET] t={t}: AMV{amv.amv_id} reset to Assignment due to deadlock alert")
-
-        # Deadlock timeout fallback and tick tracking
-        if config.ALLOCATOR_MODE == "auction":
+        # Process delivered messages & run coordination step
+        if decentralized:
+            outbound_by_amv = {a.amv_id: [] for a in amvs}
+            coord_types = (
+                ("cbba", "task_event")
+                if config.ALLOCATOR_MODE == "cbba"
+                else ("auction", "outbid", "task_event")
+            )
             for amv in amvs:
+                if amv.energy > 0.0 and getattr(amv, "_pending_trust_release_descriptors", None):
+                    outbound_by_amv[amv.amv_id].extend(amv._pending_trust_release_descriptors)
+                amv._pending_trust_release_descriptors.clear()
+
+            for amv in amvs:
+                if amv.energy <= 0.0:
+                    if amv.local_active_tid is not None:
+                        amv.release_current_task_local(
+                            t, reason="energy_depleted_halt", set_cooldown=False, next_fsm=config.FSM_IDLE
+                        )
+                    continue
+                delivered_envs = comms.deliver_envelopes(
+                    t, message_types=coord_types, receiver_ids=[amv.amv_id]
+                )
+                amv.ingest_coord_envelopes(delivered_envs.get(amv.amv_id, []), t)
+                amv.tick_local_task_waiting()
+
+                if amv.should_reallocate() and amv.local_active_tid is not None:
+                    lost_tid = int(amv.local_active_tid)
+                    reason = (
+                        "self_low_energy_release"
+                        if amv.energy < config.ENERGY_REALLOC_THRESHOLD
+                        else "self_fault_release"
+                    )
+                    next_fsm = (
+                        config.FSM_IDLE
+                        if amv.energy < config.ENERGY_REALLOC_THRESHOLD
+                        else config.FSM_ASSIGNMENT
+                    )
+                    rel_slot = amv.release_current_task_local(
+                        t,
+                        reason=f"{reason}_T{lost_tid}",
+                        set_cooldown=True,
+                        next_fsm=next_fsm,
+                    )
+                    if rel_slot is not None:
+                        outbound_by_amv[amv.amv_id].append(
+                            amv.make_task_event_descriptor(lost_tid, rel_slot, t)
+                        )
+                        consensus.reallocation_log.append({
+                            "timestep": t,
+                            "amv_id": amv.amv_id,
+                            "reason": reason,
+                            "task_id": lost_tid,
+                        })
+                        reallocation_events_by_amv[amv.amv_id].append(t)
+                        realloc_events_this_step += 1
+
+                # Unilateral deadlock timeout (DEADLOCK_TIMEOUT=30, zero global peer pause/reset)
                 if amv.fsm_state == config.FSM_DEADLOCK:
                     amv.deadlock_ticks += 1
-                    if amv.deadlock_ticks > config.DEADLOCK_TIMEOUT:  # Parameterized timeout
+                    if amv.deadlock_ticks > config.DEADLOCK_TIMEOUT:
                         deadlock_timeout_fires += 1
+                        lost_tid = amv.local_active_tid
+                        rel_slot = amv.release_current_task_local(
+                            t,
+                            reason=f"unilateral_deadlock_timeout_T{lost_tid}",
+                            set_cooldown=True,
+                            next_fsm=config.FSM_ASSIGNMENT,
+                        )
+                        if rel_slot is not None and lost_tid is not None:
+                            outbound_by_amv[amv.amv_id].append(
+                                amv.make_task_event_descriptor(lost_tid, rel_slot, t)
+                            )
+                            consensus.reallocation_log.append({
+                                "timestep": t,
+                                "amv_id": amv.amv_id,
+                                "reason": "unilateral_deadlock_timeout",
+                                "task_id": lost_tid,
+                            })
+                            consensus.deadlock_log.append({
+                                "timestep": t,
+                                "mt_before": consensus.mt,
+                                "mt_after": consensus.mt,
+                                "idled_amv": amv.amv_id,
+                            })
+                            reallocation_events_by_amv[amv.amv_id].append(t)
+                        elif lost_tid is None:
+                            amv.enter_assignment(reason="unilateral_deadlock_timeout_unassigned", timestep=t)
+                        amv.deadlock_ticks = 0
+                else:
+                    amv.deadlock_ticks = 0
+
+            for amv in amvs:
+                if amv.energy <= 0.0:
+                    continue
+                validated_msgs = amv.drain_coord_inbox()
+                outbound_by_amv[amv.amv_id].extend(
+                    consensus.step_async_for_amv(amv, validated_msgs, t)
+                )
+
+            _dispatch_coord_outbound(comms, outbound_by_amv, t, coord_dispatch_counters)
+            auction_ran_this_step = True
+
+            # Simulator post-hoc KPI observer (never exposed to AMVs)
+            claims_by_tid = defaultdict(list)
+            for amv in amvs:
+                if amv.energy > 0.0 and amv.local_active_tid is not None:
+                    claims_by_tid[int(amv.local_active_tid)].append(int(amv.amv_id))
+            import networkx as nx
+            has_conn_dup = False
+            has_part_dup = False
+            for claimants in claims_by_tid.values():
+                if len(claimants) < 2:
+                    continue
+                for idx_a in range(len(claimants)):
+                    for idx_b in range(idx_a + 1, len(claimants)):
+                        u_a, u_b = claimants[idx_a], claimants[idx_b]
+                        if comms.graph.has_node(u_a) and comms.graph.has_node(u_b) and nx.has_path(comms.graph, u_a, u_b):
+                            has_conn_dup = True
+                        else:
+                            has_part_dup = True
+            if has_conn_dup:
+                coord_metrics["connected_duplicate_claim_steps"] += 1
+            if has_part_dup:
+                coord_metrics["partition_duplicate_claim_steps"] += 1
+        else:
+            # Process delivered messages at start of step (strictly comms-gated deconfliction & recovery)
+            if getattr(config, "TYPED_INBOX_ENABLED", False):
+                delivered_messages = comms.deliver_messages(t, message_types=("outbid", "deadlock_alert"))
+            else:
+                delivered_messages = comms.deliver_messages(t)
+            
+            # Gossip-style retransmission of pending deadlock alerts
+            if config.ALLOCATOR_MODE == "auction":
+                consensus.process_pending_alerts(comms, t)
+            
+            # 1. Process outbid messages
+            for amv in amvs:
+                payloads = delivered_messages.get(amv.amv_id, [])
+                for payload in payloads:
+                    if payload.get("type") == "outbid":
+                        tid = payload["task_id"]
+                        if amv.assigned_task is not None and amv.assigned_task.task_id == tid:
+                            if config.ALLOCATOR_MODE == "vanilla_auction" and getattr(amv, 'task_assigned_duration', 0) > 30:
+                                continue
+                            amv.assigned_task.status = "unassigned"
+                            amv.assigned_task.assigned_to = None
+                            amv.assigned_task = None
+                            amv.enter_idle(reason=f"outbid_by_AMV{payload.get('winner_id')}_for_T{tid}", timestep=t)
+                            print(f"  [OUTBID MESSAGE] t={t}: AMV{amv.amv_id} released T{tid} due to outbid from AMV{payload['winner_id']}")
+
+            # 2. Process deadlock alerts
+            deadlock_alert_recipients = set()
+            for amv_id, payloads in delivered_messages.items():
+                for payload in payloads:
+                    if payload.get("type") == "deadlock_alert":
+                        deadlock_alert_recipients.add(amv_id)
+
+            if deadlock_alert_recipients and config.ALLOCATOR_MODE == "auction":
+                consensus.mt = max(0, consensus.mt - 1)
+                paused_ids = consensus.run_pausing_algorithm(amvs, tasks, comms, t)
+                for amv_id in deadlock_alert_recipients:
+                    if amv_id in paused_ids:
+                        continue
+                    amv = next((a for a in amvs if a.amv_id == amv_id), None)
+                    if amv is not None and amv.fsm_state in (config.FSM_REACHING, config.FSM_DEADLOCK):
                         if amv.assigned_task is not None:
                             amv.assigned_task.status = "unassigned"
                             amv.assigned_task.assigned_to = None
                             amv.assigned_task = None
-                        amv.enter_assignment(reason="deadlock_timeout_fallback", timestep=t)
-                        amv.deadlock_ticks = 0
-                        print(f"  [DEADLOCK TIMEOUT FALLBACK] t={t}: AMV{amv.amv_id} unilaterally broke deadlock after {config.DEADLOCK_TIMEOUT} ticks")
-                else:
-                    amv.deadlock_ticks = 0
+                        amv.enter_assignment(reason="deadlock_alert_reset", timestep=t)
+                        print(f"  [DEADLOCK RESET] t={t}: AMV{amv.amv_id} reset to Assignment due to deadlock alert")
 
-        # Update task assignment duration and release completed tasks for vanilla_auction/cbba baselines
-        for amv in amvs:
-            if amv.assigned_task is not None:
-                amv.task_assigned_duration = getattr(amv, 'task_assigned_duration', 0) + 1
-            else:
-                amv.task_assigned_duration = 0
-            
-            if config.ALLOCATOR_MODE in ("auction", "vanilla_auction", "cbba"):
-                if amv.assigned_task is not None and amv.assigned_task.status == "completed":
-                    amv.assigned_task = None
-                    amv.enter_assignment(reason="completed_task_released", timestep=t)
+            # Deadlock timeout fallback and tick tracking
+            if config.ALLOCATOR_MODE == "auction":
+                for amv in amvs:
+                    if amv.fsm_state == config.FSM_DEADLOCK:
+                        amv.deadlock_ticks += 1
+                        if amv.deadlock_ticks > config.DEADLOCK_TIMEOUT:  # Parameterized timeout
+                            deadlock_timeout_fires += 1
+                            if amv.assigned_task is not None:
+                                amv.assigned_task.status = "unassigned"
+                                amv.assigned_task.assigned_to = None
+                                amv.assigned_task = None
+                            amv.enter_assignment(reason="deadlock_timeout_fallback", timestep=t)
+                            amv.deadlock_ticks = 0
+                            print(f"  [DEADLOCK TIMEOUT FALLBACK] t={t}: AMV{amv.amv_id} unilaterally broke deadlock after {config.DEADLOCK_TIMEOUT} ticks")
+                    else:
+                        amv.deadlock_ticks = 0
+
+            # Update task assignment duration and release completed tasks for vanilla_auction/cbba baselines
+            for amv in amvs:
+                if amv.assigned_task is not None:
+                    amv.task_assigned_duration = getattr(amv, 'task_assigned_duration', 0) + 1
+                else:
+                    amv.task_assigned_duration = 0
+                
+                if config.ALLOCATOR_MODE in ("auction", "vanilla_auction", "cbba"):
+                    if amv.assigned_task is not None and amv.assigned_task.status == "completed":
+                        amv.assigned_task = None
+                        amv.enter_assignment(reason="completed_task_released", timestep=t)
 
         # 1 ── Push sensor readings & increment task waiting times
         for amv in amvs:
@@ -495,9 +767,13 @@ def main():
                         before_state = amv.fault_state
                         amv.fault_state = target_fault
                         amv.compute_availability()
-                        if amv.assigned_task is not None:
-                            amv.assigned_task._had_fault_during_serving = True
-                        task_id_serving = amv.assigned_task.task_id if amv.assigned_task else None
+                        if decentralized:
+                            amv._serving_fault_flag = True
+                            task_id_serving = amv.local_active_tid
+                        else:
+                            if amv.assigned_task is not None:
+                                amv.assigned_task._had_fault_during_serving = True
+                            task_id_serving = amv.assigned_task.task_id if amv.assigned_task else None
                         fault_injection_events.append({
                             "timestep": t,
                             "amv_id": amv.amv_id,
@@ -516,26 +792,49 @@ def main():
                 # Task just completed
                 completions_this_step.append(amv)
 
-        for amv in completions_this_step:
-            # Find which task was completed (last in list)
-            completed_tid = amv.tasks_completed[-1] if amv.tasks_completed else None
-            if completed_tid is not None:
-                consensus.handle_task_completion(
-                    amvs, tasks, comms, t,
-                    completed_task_id=completed_tid,
-                    completing_amv_id=amv.amv_id,
+        if decentralized:
+            exec_outbound = {}
+            for amv in amvs:
+                if getattr(amv, "_pending_exec_outbound", None):
+                    if amv.energy > 0.0:
+                        exec_outbound[amv.amv_id] = list(amv._pending_exec_outbound)
+                    amv._pending_exec_outbound.clear()
+                _sync_ground_truth_completion(
+                    amv,
+                    tasks_by_id,
+                    consensus,
+                    t,
+                    completion_timestamps,
+                    physical_completion_events,
+                    coord_metrics,
                 )
-                auction_ran_this_step = True
+            if exec_outbound:
+                _dispatch_coord_outbound(comms, exec_outbound, t, coord_dispatch_counters)
+        else:
+            for amv in completions_this_step:
+                # Find which task was completed (last in list)
+                completed_tid = amv.tasks_completed[-1] if amv.tasks_completed else None
+                if completed_tid is not None:
+                    consensus.handle_task_completion(
+                        amvs, tasks, comms, t,
+                        completed_task_id=completed_tid,
+                        completing_amv_id=amv.amv_id,
+                    )
+                    auction_ran_this_step = True
 
         # 4b — AMVs that just went Idle with no remaining tasks → Patrol
         for amv in amvs:
             if getattr(amv, 'paused_until_timestep', 0) > t:
                 continue
-            if amv.fsm_state == config.FSM_IDLE and amv.assigned_task is None:
-                amv.enter_patrol(all_tasks=tasks, reason="idle_no_remaining_tasks", timestep=t)
+            has_task = (amv.local_active_tid is not None) if decentralized else (amv.assigned_task is not None)
+            if amv.fsm_state == config.FSM_IDLE and not has_task:
+                if decentralized:
+                    amv.enter_patrol(reason="idle_no_remaining_tasks", timestep=t)
+                else:
+                    amv.enter_patrol(all_tasks=tasks, reason="idle_no_remaining_tasks", timestep=t)
 
         # 4b2 — Dynamic task respawn when all tasks complete
-        if (config.DYNAMIC_TASK_RESPAWN and
+        if (not decentralized and config.DYNAMIC_TASK_RESPAWN and
                 all(tk.status == 'completed' for tk in tasks if not tk.is_dummy)):
             print(f"  [RESPAWN] All tasks completed at t={t}. "
                   f"Spawning {config.N_RESPAWN_TASKS} new tasks.")
@@ -556,20 +855,24 @@ def main():
 
         # 4c — Forced patrol for stuck AMVs (idle/assignment >8 steps)
         for amv in amvs:
-            if amv.fsm_state in (config.FSM_IDLE, config.FSM_ASSIGNMENT) and amv.assigned_task is None:
+            has_task = (amv.local_active_tid is not None) if decentralized else (amv.assigned_task is not None)
+            if amv.fsm_state in (config.FSM_IDLE, config.FSM_ASSIGNMENT) and not has_task:
                 amv_idle_counter[amv.amv_id] += 1
             else:
                 amv_idle_counter[amv.amv_id] = 0
 
             if amv_idle_counter[amv.amv_id] > 8:
-                amv.enter_patrol(all_tasks=tasks, reason="forced_patrol_idle_timeout", timestep=t)
+                if decentralized:
+                    amv.enter_patrol(reason="forced_patrol_idle_timeout", timestep=t)
+                else:
+                    amv.enter_patrol(all_tasks=tasks, reason="forced_patrol_idle_timeout", timestep=t)
                 amv_idle_counter[amv.amv_id] = 0
 
-        # 5 — Deliver queued messages / typed telemetry ingestion
+        # 5 — Deliver queued messages / typed telemetry ingestion (skip untyped pop-all in decentralized mode)
         if getattr(config, "TELEMETRY_ENABLED", False):
             _ingest_telemetry_for_step(comms, amvs, amv_by_id, t, telemetry_counts)
-        elif getattr(config, "TYPED_INBOX_ENABLED", False):
-            # Typed inbox enabled without telemetry: preserve ready messages for consumers
+        elif decentralized or getattr(config, "TYPED_INBOX_ENABLED", False):
+            # Preserve ready coordination envelopes in _ready_inbox for next-step typed retrieval
             pass
         else:
             comms.deliver_messages(t)
@@ -636,18 +939,26 @@ def main():
                 amv.maybe_switch_csv(t, csv_switch_log=csv_switch_log)
 
                 # ── Symbolic: post-fault evaluation (Rules 1 & 2) ──────────
-                post_verdicts = rule_engine.evaluate_post_fault(amv)
+                active_re = amv.rule_engine if decentralized else rule_engine
+                post_verdicts = active_re.evaluate_post_fault(amv)
                 for v in post_verdicts:
                     log_verdict(v, t, amv.amv_id)
                 if config.ALLOCATOR_MODE != "vanilla_auction":
-                    amv_speed_caps[amv.amv_id] = rule_engine.get_speed_cap(amv)
+                    amv_speed_caps[amv.amv_id] = active_re.get_speed_cap(amv)
                 else:
                     amv_speed_caps[amv.amv_id] = 5.0
 
             # ── Symbolic: fleet-wide audit (Rules 7 & 8) ──────────────────
-            fleet_verdicts = rule_engine.evaluate_fleet(amvs)
-            for v in fleet_verdicts:
-                log_verdict(v, t, -1)
+            if decentralized:
+                for amv in amvs:
+                    peer_view = amv.build_local_epistemic_peer_view(t)
+                    fleet_verdicts = amv.rule_engine.evaluate_fleet_local(amv, peer_view=peer_view)
+                    for v in fleet_verdicts:
+                        log_verdict(v, t, amv.amv_id)
+            else:
+                fleet_verdicts = rule_engine.evaluate_fleet(amvs)
+                for v in fleet_verdicts:
+                    log_verdict(v, t, -1)
 
             amv_positions = {a.amv_id: tuple(a.position) for a in amvs}
             amv_depths = {a.amv_id: a.depth for a in amvs}
@@ -664,55 +975,58 @@ def main():
                 if amv.check_local_deadlock():
                     pass  # state transitions handled inside
 
-            # Run EDMC deadlock detection
-            if config.ALLOCATOR_MODE == "auction":
-                # Check for confirmed-lost vehicles
-                lost_amv_ids = {a.amv_id for a in amvs if a.energy <= 0.0}
-                lost_needs_realloc = False
-                if lost_amv_ids:
-                    # Clear prices of the tasks held by lost vehicles and trigger global alert immediately (fast path)
-                    for amv in amvs:
-                        if amv.energy <= 0.0 and amv.amv_id not in consensus.handled_lost_amvs:
-                            consensus.handled_lost_amvs.add(amv.amv_id)
-                            curr_assign = consensus.local_assignments.get(amv.amv_id)
-                            if curr_assign is not None:
-                                tid = curr_assign[0]
-                                for aid in consensus.local_prices:
-                                    if tid in consensus.local_prices[aid]:
-                                        del consensus.local_prices[aid][tid]
-                                consensus.local_assignments[amv.amv_id] = None
-                                lost_needs_realloc = True
-                                print(f"  [FAST PATH] t={t}: Cleared local prices for T{tid} previously held by lost AMV{amv.amv_id}")
-                
-                alerted_amvs = []
-                if lost_needs_realloc:
-                    global_deadlock = True
-                    alerted_amvs = [a.amv_id for a in amvs if a.energy > 0.0]
-                    print(f"  [FAST PATH] t={t}: Confirmed-lost AMV detected. Skipping EDMC and triggering deadlock alert.")
-                else:
-                    global_deadlock, alerted_amvs = consensus.run_edmc(amvs, comms, t)
-                
-                if global_deadlock:
-                    consensus.handle_global_deadlock(amvs, tasks, comms, t)
+            # Disable global [FAST PATH], global synchronous run_edmc, [IMMEDIATE RESET],
+            # and synchronous CBBA run_auction_round when DECENTRALIZED_COORD_ENABLED=True.
+            if not decentralized:
+                # Run EDMC deadlock detection
+                if config.ALLOCATOR_MODE == "auction":
+                    # Check for confirmed-lost vehicles
+                    lost_amv_ids = {a.amv_id for a in amvs if a.energy <= 0.0}
+                    lost_needs_realloc = False
+                    if lost_amv_ids:
+                        # Clear prices of the tasks held by lost vehicles and trigger global alert immediately (fast path)
+                        for amv in amvs:
+                            if amv.energy <= 0.0 and amv.amv_id not in consensus.handled_lost_amvs:
+                                consensus.handled_lost_amvs.add(amv.amv_id)
+                                curr_assign = consensus.local_assignments.get(amv.amv_id)
+                                if curr_assign is not None:
+                                    tid = curr_assign[0]
+                                    for aid in consensus.local_prices:
+                                        if tid in consensus.local_prices[aid]:
+                                            del consensus.local_prices[aid][tid]
+                                    consensus.local_assignments[amv.amv_id] = None
+                                    lost_needs_realloc = True
+                                    print(f"  [FAST PATH] t={t}: Cleared local prices for T{tid} previously held by lost AMV{amv.amv_id}")
+                    
+                    alerted_amvs = []
+                    if lost_needs_realloc:
+                        global_deadlock = True
+                        alerted_amvs = [a.amv_id for a in amvs if a.energy > 0.0]
+                        print(f"  [FAST PATH] t={t}: Confirmed-lost AMV detected. Skipping EDMC and triggering deadlock alert.")
+                    else:
+                        global_deadlock, alerted_amvs = consensus.run_edmc(amvs, comms, t)
+                    
+                    if global_deadlock:
+                        consensus.handle_global_deadlock(amvs, tasks, comms, t)
+                        auction_ran_this_step = True
+                    
+                    # Process the merged alerts immediately at the end of the step!
+                    if alerted_amvs:
+                        paused_ids = consensus.run_pausing_algorithm(amvs, tasks, comms, t)
+                        for amv_id in alerted_amvs:
+                            if amv_id in paused_ids:
+                                continue
+                            amv = next((a for a in amvs if a.amv_id == amv_id), None)
+                            if amv is not None and amv.fsm_state in (config.FSM_REACHING, config.FSM_DEADLOCK):
+                                if amv.assigned_task is not None:
+                                    amv.assigned_task.status = "unassigned"
+                                    amv.assigned_task.assigned_to = None
+                                    amv.assigned_task = None
+                                amv.enter_assignment(reason="edmc_deadlock_immediate_reset", timestep=t)
+                                print(f"  [IMMEDIATE RESET] t={t}: AMV{amv.amv_id} reset to Assignment due to merged alert")
+                elif config.ALLOCATOR_MODE == "cbba":
+                    consensus.run_auction_round(amvs, tasks, comms, t)
                     auction_ran_this_step = True
-                
-                # Process the merged alerts immediately at the end of the step!
-                if alerted_amvs:
-                    paused_ids = consensus.run_pausing_algorithm(amvs, tasks, comms, t)
-                    for amv_id in alerted_amvs:
-                        if amv_id in paused_ids:
-                            continue
-                        amv = next((a for a in amvs if a.amv_id == amv_id), None)
-                        if amv is not None and amv.fsm_state in (config.FSM_REACHING, config.FSM_DEADLOCK):
-                            if amv.assigned_task is not None:
-                                amv.assigned_task.status = "unassigned"
-                                amv.assigned_task.assigned_to = None
-                                amv.assigned_task = None
-                            amv.enter_assignment(reason="edmc_deadlock_immediate_reset", timestep=t)
-                            print(f"  [IMMEDIATE RESET] t={t}: AMV{amv.amv_id} reset to Assignment due to merged alert")
-            elif config.ALLOCATOR_MODE == "cbba":
-                consensus.run_auction_round(amvs, tasks, comms, t)
-                auction_ran_this_step = True
 
         # ── Stress scenario injection ──────────────────────────────────────
         if config.STRESS_SCENARIO == 'amv_loss' and t == config.STRESS_START_TIMESTEP:
@@ -721,11 +1035,19 @@ def main():
                 if amv.amv_id in (0, 1):
                     before_energy = amv.energy
                     amv.energy = 0.0
-                    if amv.assigned_task is not None:
-                        amv.assigned_task.status = 'unassigned'
-                        amv.assigned_task.assigned_to = None
-                        amv.assigned_task = None
-                    amv.enter_idle(reason="stress_amv_energy_loss", timestep=t)
+                    if decentralized:
+                        if amv.local_active_tid is not None:
+                            amv.release_current_task_local(
+                                t, reason="stress_amv_energy_loss", set_cooldown=False, next_fsm=config.FSM_IDLE
+                            )
+                        else:
+                            amv.enter_idle(reason="stress_amv_energy_loss", timestep=t)
+                    else:
+                        if amv.assigned_task is not None:
+                            amv.assigned_task.status = 'unassigned'
+                            amv.assigned_task.assigned_to = None
+                            amv.assigned_task = None
+                        amv.enter_idle(reason="stress_amv_energy_loss", timestep=t)
                     fault_injection_events.append({
                         "timestep": t,
                         "amv_id": amv.amv_id,
@@ -785,190 +1107,214 @@ def main():
         if config.INJECT_MISCLASSIFICATION:
             target_amv = next((a for a in amvs
                               if a.amv_id == config.MISCLASSIFICATION_TARGET_AMV), None)
-            if (target_amv is not None
-                    and target_amv._current_csv_class == 'actuator_degraded_severe'
-                    and target_amv.fault_state == 'normal'
-                    and target_amv.assigned_task is not None):
+            has_bad_task = (
+                target_amv is not None
+                and target_amv._current_csv_class == 'actuator_degraded_severe'
+                and target_amv.fault_state == 'normal'
+                and (
+                    (target_amv.local_active_tid is not None)
+                    if decentralized
+                    else (target_amv.assigned_task is not None)
+                )
+            )
+            if has_bad_task:
                 misclass_tasks_assigned_while_bad += 1
 
-        # 7 — Check reallocation (fault/energy)
-        for amv in amvs:
-            if amv.should_reallocate() and amv.assigned_task is not None:
-                reason = "fault" if amv.fault_state in (
-                    "actuator_degraded_severe", "sensor_failure") else "energy"
-                consensus.trigger_reallocation(amv, tasks, t, reason=reason)
-                realloc_events_this_step += 1
-                # Fix A: record per-AMV reallocation
-                reallocation_events_by_amv[amv.amv_id].append(t)
-
-        if realloc_events_this_step > 0:
+        if not decentralized:
+            # 7 — Check reallocation (fault/energy)
             for amv in amvs:
-                amv.compute_availability()
-            
-            # ── Symbolic: Pre-auction screening (Bug 3 Part A) ──────────
-            blocked_pairs = {a.amv_id: set() for a in amvs}
-            if config.ALLOCATOR_MODE != "vanilla_auction" and not getattr(rule_engine, "fleet_audit_strikes", 0) >= 3:  # Only screen if not escalated
-                unassigned_tasks = [tk for tk in tasks if tk.status == 'unassigned' and not tk.is_dummy]
-                active_tasks = len([tk for tk in tasks if tk.status == 'active'])
-                remaining_tasks = len(unassigned_tasks) + active_tasks
+                if amv.should_reallocate() and amv.assigned_task is not None:
+                    reason = "fault" if amv.fault_state in (
+                        "actuator_degraded_severe", "sensor_failure") else "energy"
+                    consensus.trigger_reallocation(amv, tasks, t, reason=reason)
+                    realloc_events_this_step += 1
+                    # Fix A: record per-AMV reallocation
+                    reallocation_events_by_amv[amv.amv_id].append(t)
+
+            if realloc_events_this_step > 0:
                 for amv in amvs:
-                    if getattr(amv, "fsm_state", "") in (config.FSM_IDLE, config.FSM_ASSIGNMENT, config.FSM_PATROL):
-                        for task in unassigned_tasks:
-                            if not rule_engine.is_assignment_safe(amv, task, amvs, remaining_tasks):
-                                blocked_pairs[amv.amv_id].add(task.task_id)
-                                print(f"  [SCREENED] AMV{amv.amv_id} blocked from T{task.task_id} pre-auction")
-
-            consensus.run_auction_round(amvs, tasks, comms, current_timestep=t)
-
-            # ── Symbolic: Post-auction safety net (Bug 3 Part B) ─────────
-            for amv in amvs:
-                if amv.assigned_task is not None and amv.assigned_task.task_id in blocked_pairs[amv.amv_id]:
-                    # Release the task
-                    released_tid = amv.assigned_task.task_id
-                    amv.assigned_task.status = 'unassigned'
-                    amv.assigned_task.assigned_to = None
-                    amv.assigned_task = None
-                    amv.enter_assignment(reason=f"symbolic_post_realloc_screen_T{released_tid}", timestep=t)
-                    print(f"  [UNASSIGNED] AMV{amv.amv_id} stripped of T{released_tid} post-auction")
-
-            auction_ran_this_step = True
-
-        # Fix 4 — Keep mt aligned with remaining tasks
-        unassigned = len([tk for tk in tasks
-                          if tk.status == 'unassigned' and not tk.is_dummy])
-        active_tasks = len([tk for tk in tasks if tk.status == 'active'])
-        remaining = unassigned + active_tasks
-        if remaining > 0:
-            healthy_count = len([a for a in amvs if a.energy > 0])
-            consensus.mt = max(consensus.mt, min(remaining, healthy_count))
-
-        # Periodic auction every 5 timesteps — ensures idle AMVs get assignments
-        if t % 5 == 0 and not auction_ran_this_step:
-            # Fix 2 — Wake all idle and patrol AMVs before auction
-            for amv in amvs:
-                if getattr(amv, 'paused_until_timestep', 0) > t:
-                    continue
-                if (amv.assigned_task is None and
-                        amv.fsm_state in (config.FSM_IDLE,
-                                          config.FSM_PATROL,
-                                          config.FSM_ASSIGNMENT)):
-                    amv.enter_assignment(reason="wake_for_periodic_auction", timestep=t)
-
-            # ── Symbolic: Pre-auction screening (Bug 3 Part A) ──────────
-            blocked_pairs = {a.amv_id: set() for a in amvs}
-            if config.ALLOCATOR_MODE != "vanilla_auction" and not getattr(rule_engine, "fleet_audit_strikes", 0) >= 3:
-                unassigned_tasks = [tk for tk in tasks if tk.status == 'unassigned' and not tk.is_dummy]
-                active_tasks = len([tk for tk in tasks if tk.status == 'active'])
-                remaining_tasks = len(unassigned_tasks) + active_tasks
-                for amv in amvs:
-                    if getattr(amv, "fsm_state", "") in (config.FSM_IDLE, config.FSM_ASSIGNMENT, config.FSM_PATROL):
-                        for task in unassigned_tasks:
-                            if not rule_engine.is_assignment_safe(amv, task, amvs, remaining_tasks):
-                                blocked_pairs[amv.amv_id].add(task.task_id)
-                                print(f"  [SCREENED] AMV{amv.amv_id} blocked from T{task.task_id} pre-auction")
-
-            consensus.run_auction_round(amvs, tasks, comms, current_timestep=t)
-
-            # ── Symbolic: Post-auction safety net (Bug 3 Part B) ─────────
-            for amv in amvs:
-                if amv.assigned_task is not None and amv.assigned_task.task_id in blocked_pairs[amv.amv_id]:
-                    # Release the task
-                    released_tid = amv.assigned_task.task_id
-                    amv.assigned_task.status = 'unassigned'
-                    amv.assigned_task.assigned_to = None
-                    amv.assigned_task = None
-                    amv.enter_assignment(reason=f"symbolic_post_periodic_auction_screen_T{released_tid}", timestep=t)  # Return to assignment-seeking state
-                    print(f"  [UNASSIGNED] AMV{amv.amv_id} stripped of T{released_tid} post-auction")
-
-            # Force reaching for any AMV that just got assigned
-            for amv in amvs:
-                if (amv.assigned_task is not None
-                        and not amv.assigned_task.is_dummy
-                        and amv.fsm_state == config.FSM_ASSIGNMENT):
-                    amv.enter_reaching(reason=f"periodic_auction_assigned_T{amv.assigned_task.task_id}", timestep=t)
-            auction_ran_this_step = True
-
-        # Fix 3 — Hard force-assignment safety net every 10 timesteps
-        if t % 10 == 0:
-            unassigned_tasks = [tk for tk in tasks
-                                if tk.status == 'unassigned' and not tk.is_dummy]
-            for amv in amvs:
-                if (amv.assigned_task is None
-                        and amv.fsm_state in (config.FSM_IDLE, config.FSM_ASSIGNMENT,
-                                              config.FSM_PATROL)
-                        and amv.availability > config.BID_AVAILABILITY_THRESHOLD
-                        and getattr(amv, 'trust_score', 1.0) >= config.TRUST_THRESHOLD
-                        and amv.energy > config.ENERGY_REALLOC_THRESHOLD
-                        and unassigned_tasks):
-                    nearest = min(unassigned_tasks,
-                                  key=lambda tk: np.linalg.norm(
-                                      amv.position - tk.position))
-
-                    # ── Symbolic: safety gate before force-assignment ──────
-                    # Need remaining tasks count for energy floor logic
-                    active_for_force = len([tk for tk in tasks if tk.status == 'active'])
-                    remain_for_force = len(unassigned_tasks) + active_for_force
-
-                    if config.ALLOCATOR_MODE != "vanilla_auction" and not rule_engine.is_assignment_safe(amv, nearest, amvs, remain_for_force):
-                        print(f"  [VETOED] AMV{amv.amv_id} ✗ T{nearest.task_id} "
-                              f"(symbolic rule vetoed assignment)")
-                        continue
-
-                    nearest.status = 'active'
-                    nearest.assigned_to = amv.amv_id
-                    amv.assigned_task = nearest
-                    amv.enter_reaching(reason=f"force_assignment_safety_net_T{nearest.task_id}", timestep=t)
-                    unassigned_tasks.remove(nearest)
-                    print(f"  [FORCED] AMV{amv.amv_id} → T{nearest.task_id} "
-                          f"(energy={amv.energy:.0f}% avail={amv.availability:.2f})")
-
-            # 3b — Mesh animation snapshot every 10 timesteps
-            mesh_animation_log.append({
-                'timestep': t,
-                'amv_positions': {a.amv_id: a.position.copy() for a in amvs},
-                'amv_states': {a.amv_id: a.fsm_state for a in amvs},
-                'amv_depths': {a.amv_id: a.depth for a in amvs},
-                'task_statuses': {tk.task_id: (tk.position.copy(), tk.status)
-                                  for tk in tasks if not tk.is_dummy},
-                'edges': [(u, v, data.get('packet_loss_prob', 0.5))
-                          for u, v, data in comms.graph.edges(data=True)],
-            })
-
-        # 8 — Deadlock AMVs → back to Assignment on reassignment trigger
-        for amv in amvs:
-            if amv.fsm_state == config.FSM_DEADLOCK and amv.assigned_task is None:
-                amv.enter_assignment(reason="deadlock_unassigned_retry", timestep=t)
+                    amv.compute_availability()
                 
-                # ── Symbolic: Pre-auction screening (Bug 3) ──────────
+                # ── Symbolic: Pre-auction screening (Bug 3 Part A) ──────────
                 blocked_pairs = {a.amv_id: set() for a in amvs}
-                if not getattr(rule_engine, "fleet_audit_strikes", 0) >= 3:
+                if config.ALLOCATOR_MODE != "vanilla_auction" and not getattr(rule_engine, "fleet_audit_strikes", 0) >= 3:  # Only screen if not escalated
                     unassigned_tasks = [tk for tk in tasks if tk.status == 'unassigned' and not tk.is_dummy]
                     active_tasks = len([tk for tk in tasks if tk.status == 'active'])
                     remaining_tasks = len(unassigned_tasks) + active_tasks
-                    for a in amvs:
-                        if getattr(a, "fsm_state", "") in (config.FSM_IDLE, config.FSM_ASSIGNMENT, config.FSM_PATROL):
+                    for amv in amvs:
+                        if getattr(amv, "fsm_state", "") in (config.FSM_IDLE, config.FSM_ASSIGNMENT, config.FSM_PATROL):
                             for task in unassigned_tasks:
-                                if not rule_engine.is_assignment_safe(a, task, amvs, remaining_tasks):
-                                    blocked_pairs[a.amv_id].add(task.task_id)
-                                    print(f"  [SCREENED] AMV{a.amv_id} blocked from T{task.task_id} pre-auction")
+                                if not rule_engine.is_assignment_safe(amv, task, amvs, remaining_tasks):
+                                    blocked_pairs[amv.amv_id].add(task.task_id)
+                                    print(f"  [SCREENED] AMV{amv.amv_id} blocked from T{task.task_id} pre-auction")
 
                 consensus.run_auction_round(amvs, tasks, comms, current_timestep=t)
 
-                # ── Symbolic: Post-auction safety net (Bug 3) ─────────
-                for a in amvs:
-                    if a.assigned_task is not None and a.assigned_task.task_id in blocked_pairs[a.amv_id]:
-                        released_tid = a.assigned_task.task_id
-                        a.assigned_task.status = 'unassigned'
-                        a.assigned_task.assigned_to = None
-                        a.assigned_task = None
-                        a.enter_assignment(reason=f"symbolic_deadlock_realloc_screen_T{released_tid}", timestep=t)
-                        print(f"  [UNASSIGNED] AMV{a.amv_id} stripped of T{released_tid} post-auction")
+                # ── Symbolic: Post-auction safety net (Bug 3 Part B) ─────────
+                for amv in amvs:
+                    if amv.assigned_task is not None and amv.assigned_task.task_id in blocked_pairs[amv.amv_id]:
+                        # Release the task
+                        released_tid = amv.assigned_task.task_id
+                        amv.assigned_task.status = 'unassigned'
+                        amv.assigned_task.assigned_to = None
+                        amv.assigned_task = None
+                        amv.enter_assignment(reason=f"symbolic_post_realloc_screen_T{released_tid}", timestep=t)
+                        print(f"  [UNASSIGNED] AMV{amv.amv_id} stripped of T{released_tid} post-auction")
 
                 auction_ran_this_step = True
 
-        # 9 — Fix 4: update benefit snapshot only when an auction fires
-        if auction_ran_this_step:
-            last_auction_benefit = consensus.compute_total_benefit(amvs, tasks)
+            # Fix 4 — Keep mt aligned with remaining tasks
+            unassigned = len([tk for tk in tasks
+                              if tk.status == 'unassigned' and not tk.is_dummy])
+            active_tasks = len([tk for tk in tasks if tk.status == 'active'])
+            remaining = unassigned + active_tasks
+            if remaining > 0:
+                healthy_count = len([a for a in amvs if a.energy > 0])
+                consensus.mt = max(consensus.mt, min(remaining, healthy_count))
+
+            # Periodic auction every 5 timesteps — ensures idle AMVs get assignments
+            if t % 5 == 0 and not auction_ran_this_step:
+                # Fix 2 — Wake all idle and patrol AMVs before auction
+                for amv in amvs:
+                    if getattr(amv, 'paused_until_timestep', 0) > t:
+                        continue
+                    if (amv.assigned_task is None and
+                            amv.fsm_state in (config.FSM_IDLE,
+                                              config.FSM_PATROL,
+                                              config.FSM_ASSIGNMENT)):
+                        amv.enter_assignment(reason="wake_for_periodic_auction", timestep=t)
+
+                # ── Symbolic: Pre-auction screening (Bug 3 Part A) ──────────
+                blocked_pairs = {a.amv_id: set() for a in amvs}
+                if config.ALLOCATOR_MODE != "vanilla_auction" and not getattr(rule_engine, "fleet_audit_strikes", 0) >= 3:
+                    unassigned_tasks = [tk for tk in tasks if tk.status == 'unassigned' and not tk.is_dummy]
+                    active_tasks = len([tk for tk in tasks if tk.status == 'active'])
+                    remaining_tasks = len(unassigned_tasks) + active_tasks
+                    for amv in amvs:
+                        if getattr(amv, "fsm_state", "") in (config.FSM_IDLE, config.FSM_ASSIGNMENT, config.FSM_PATROL):
+                            for task in unassigned_tasks:
+                                if not rule_engine.is_assignment_safe(amv, task, amvs, remaining_tasks):
+                                    blocked_pairs[amv.amv_id].add(task.task_id)
+                                    print(f"  [SCREENED] AMV{amv.amv_id} blocked from T{task.task_id} pre-auction")
+
+                consensus.run_auction_round(amvs, tasks, comms, current_timestep=t)
+
+                # ── Symbolic: Post-auction safety net (Bug 3 Part B) ─────────
+                for amv in amvs:
+                    if amv.assigned_task is not None and amv.assigned_task.task_id in blocked_pairs[amv.amv_id]:
+                        # Release the task
+                        released_tid = amv.assigned_task.task_id
+                        amv.assigned_task.status = 'unassigned'
+                        amv.assigned_task.assigned_to = None
+                        amv.assigned_task = None
+                        amv.enter_assignment(reason=f"symbolic_post_periodic_auction_screen_T{released_tid}", timestep=t)  # Return to assignment-seeking state
+                        print(f"  [UNASSIGNED] AMV{amv.amv_id} stripped of T{released_tid} post-auction")
+
+                # Force reaching for any AMV that just got assigned
+                for amv in amvs:
+                    if (amv.assigned_task is not None
+                            and not amv.assigned_task.is_dummy
+                            and amv.fsm_state == config.FSM_ASSIGNMENT):
+                        amv.enter_reaching(reason=f"periodic_auction_assigned_T{amv.assigned_task.task_id}", timestep=t)
+                auction_ran_this_step = True
+
+            # Fix 3 — Hard force-assignment safety net every 10 timesteps
+            if t % 10 == 0:
+                unassigned_tasks = [tk for tk in tasks
+                                    if tk.status == 'unassigned' and not tk.is_dummy]
+                for amv in amvs:
+                    if (amv.assigned_task is None
+                            and amv.fsm_state in (config.FSM_IDLE, config.FSM_ASSIGNMENT,
+                                                  config.FSM_PATROL)
+                            and amv.availability > config.BID_AVAILABILITY_THRESHOLD
+                            and getattr(amv, 'trust_score', 1.0) >= config.TRUST_THRESHOLD
+                            and amv.energy > config.ENERGY_REALLOC_THRESHOLD
+                            and unassigned_tasks):
+                        nearest = min(unassigned_tasks,
+                                      key=lambda tk: np.linalg.norm(
+                                          amv.position - tk.position))
+
+                        # ── Symbolic: safety gate before force-assignment ──────
+                        # Need remaining tasks count for energy floor logic
+                        active_for_force = len([tk for tk in tasks if tk.status == 'active'])
+                        remain_for_force = len(unassigned_tasks) + active_for_force
+
+                        if config.ALLOCATOR_MODE != "vanilla_auction" and not rule_engine.is_assignment_safe(amv, nearest, amvs, remain_for_force):
+                            print(f"  [VETOED] AMV{amv.amv_id} ✗ T{nearest.task_id} "
+                                  f"(symbolic rule vetoed assignment)")
+                            continue
+
+                        nearest.status = 'active'
+                        nearest.assigned_to = amv.amv_id
+                        amv.assigned_task = nearest
+                        amv.enter_reaching(reason=f"force_assignment_safety_net_T{nearest.task_id}", timestep=t)
+                        unassigned_tasks.remove(nearest)
+                        print(f"  [FORCED] AMV{amv.amv_id} → T{nearest.task_id} "
+                              f"(energy={amv.energy:.0f}% avail={amv.availability:.2f})")
+
+                # 3b — Mesh animation snapshot every 10 timesteps
+                mesh_animation_log.append({
+                    'timestep': t,
+                    'amv_positions': {a.amv_id: a.position.copy() for a in amvs},
+                    'amv_states': {a.amv_id: a.fsm_state for a in amvs},
+                    'amv_depths': {a.amv_id: a.depth for a in amvs},
+                    'task_statuses': {tk.task_id: (tk.position.copy(), tk.status)
+                                      for tk in tasks if not tk.is_dummy},
+                    'edges': [(u, v, data.get('packet_loss_prob', 0.5))
+                              for u, v, data in comms.graph.edges(data=True)],
+                })
+
+            # 8 — Deadlock AMVs → back to Assignment on reassignment trigger
+            for amv in amvs:
+                if amv.fsm_state == config.FSM_DEADLOCK and amv.assigned_task is None:
+                    amv.enter_assignment(reason="deadlock_unassigned_retry", timestep=t)
+                    
+                    # ── Symbolic: Pre-auction screening (Bug 3) ──────────
+                    blocked_pairs = {a.amv_id: set() for a in amvs}
+                    if not getattr(rule_engine, "fleet_audit_strikes", 0) >= 3:
+                        unassigned_tasks = [tk for tk in tasks if tk.status == 'unassigned' and not tk.is_dummy]
+                        active_tasks = len([tk for tk in tasks if tk.status == 'active'])
+                        remaining_tasks = len(unassigned_tasks) + active_tasks
+                        for a in amvs:
+                            if getattr(a, "fsm_state", "") in (config.FSM_IDLE, config.FSM_ASSIGNMENT, config.FSM_PATROL):
+                                for task in unassigned_tasks:
+                                    if not rule_engine.is_assignment_safe(a, task, amvs, remaining_tasks):
+                                        blocked_pairs[a.amv_id].add(task.task_id)
+                                        print(f"  [SCREENED] AMV{a.amv_id} blocked from T{task.task_id} pre-auction")
+
+                    consensus.run_auction_round(amvs, tasks, comms, current_timestep=t)
+
+                    # ── Symbolic: Post-auction safety net (Bug 3) ─────────
+                    for a in amvs:
+                        if a.assigned_task is not None and a.assigned_task.task_id in blocked_pairs[a.amv_id]:
+                            released_tid = a.assigned_task.task_id
+                            a.assigned_task.status = 'unassigned'
+                            a.assigned_task.assigned_to = None
+                            a.assigned_task = None
+                            a.enter_assignment(reason=f"symbolic_deadlock_realloc_screen_T{released_tid}", timestep=t)
+                            print(f"  [UNASSIGNED] AMV{a.amv_id} stripped of T{released_tid} post-auction")
+
+                    auction_ran_this_step = True
+
+            # 9 — Fix 4: update benefit snapshot only when an auction fires
+            if auction_ran_this_step:
+                last_auction_benefit = consensus.compute_total_benefit(amvs, tasks)
+        else:
+            if t % 10 == 0:
+                mesh_animation_log.append({
+                    'timestep': t,
+                    'amv_positions': {a.amv_id: a.position.copy() for a in amvs},
+                    'amv_states': {a.amv_id: a.fsm_state for a in amvs},
+                    'amv_depths': {a.amv_id: a.depth for a in amvs},
+                    'task_statuses': {tk.task_id: (tk.position.copy(), tk.status)
+                                      for tk in tasks if not tk.is_dummy},
+                    'edges': [(u, v, data.get('packet_loss_prob', 0.5))
+                              for u, v, data in comms.graph.edges(data=True)],
+                })
+            if auction_ran_this_step:
+                last_auction_benefit = sum(
+                    float(a.local_current_bid) for a in amvs if a.local_active_tid is not None
+                )
         benefit_snapshot_log.append((t, last_auction_benefit))
 
         # 10 — Log proposals and mt
@@ -998,8 +1344,16 @@ def main():
             if not hasattr(amv, 'fsm_history'):
                 amv.fsm_history = [amv.fsm_state]
             amv.fsm_history.append(amv.fsm_state)
-            
-            task_pos = amv.assigned_task.position.copy() if amv.assigned_task is not None else None
+
+            if decentralized:
+                tid_cur = amv.local_active_tid
+                task_pos = (
+                    np.asarray(amv.task_specs[tid_cur].position, dtype=np.float64).copy()
+                    if (tid_cur is not None and tid_cur in amv.task_specs)
+                    else None
+                )
+            else:
+                task_pos = amv.assigned_task.position.copy() if amv.assigned_task is not None else None
             if not hasattr(amv, 'task_pos_history'):
                 amv.task_pos_history = [task_pos]
             amv.task_pos_history.append(task_pos)
@@ -1062,7 +1416,10 @@ def main():
         # Track stalled AMV-timesteps
         stalled_amvs_this_step = 0
         for amv in amvs:
-            if amv.energy > 0 and amv.assigned_task is not None and not amv.assigned_task.is_dummy:
+            cur_tid = amv.local_active_tid if decentralized else (
+                amv.assigned_task.task_id if (amv.assigned_task is not None and not amv.assigned_task.is_dummy) else None
+            )
+            if amv.energy > 0 and cur_tid is not None:
                 if amv.fsm_state in (config.FSM_REACHING, config.FSM_DEADLOCK):
                     is_stalled = False
                     if config.ALLOCATOR_MODE == "auction":
@@ -1074,9 +1431,9 @@ def main():
                             is_stalled = True
                         elif amv.fault_state == "sensor_failure" and amv.depth > config.THERMOCLINE_DEPTH * 0.9:
                             is_stalled = True
-                        else:
+                        elif not decentralized:
                             # Blocked by a dead or severely degraded vehicle holding a conflicting task
-                            task_id = amv.assigned_task.task_id
+                            task_id = cur_tid
                             conflict_stalled = False
                             for other in amvs:
                                 if other.amv_id != amv.amv_id and other.assigned_task is not None and other.assigned_task.task_id == task_id:
@@ -1091,9 +1448,9 @@ def main():
                             is_stalled = True
                         elif amv.fault_state == "sensor_failure" and amv.depth > config.THERMOCLINE_DEPTH * 0.9:
                             is_stalled = True
-                        else:
+                        elif not decentralized:
                             # Blocked by a dead or severely degraded vehicle holding a conflicting task
-                            task_id = amv.assigned_task.task_id
+                            task_id = cur_tid
                             winner_id = consensus.z[amv.amv_id].get(task_id)
                             if winner_id is not None and winner_id != amv.amv_id:
                                 winner_amv = next((a for a in amvs if a.amv_id == winner_id), None)
@@ -1105,9 +1462,18 @@ def main():
         stalled_amv_timesteps += stalled_amvs_this_step
 
         # Track active task delays (time spent in active state without being completed)
-        for task in tasks:
-            if not task.is_dummy and task.status == "active":
-                task_active_delay[task.task_id] += 1
+        if decentralized:
+            active_ground_tids = {
+                int(a.local_active_tid) for a in amvs
+                if a.energy > 0.0 and a.local_active_tid is not None
+            }
+            for task in tasks:
+                if not task.is_dummy and task.status != "completed" and task.task_id in active_ground_tids:
+                    task_active_delay[task.task_id] += 1
+        else:
+            for task in tasks:
+                if not task.is_dummy and task.status == "active":
+                    task_active_delay[task.task_id] += 1
 
         log_rows.append({
             "timestep": t,
@@ -1133,7 +1499,11 @@ def main():
                     "observed_speed": float(getattr(amv, "observed_speed", amv.speed)),
                     "availability": float(getattr(amv, "availability", 1.0)),
                     "energy": float(amv.energy),
-                    "assigned_task_id": amv.assigned_task.task_id if amv.assigned_task is not None else None,
+                    "assigned_task_id": (
+                        amv.local_active_tid
+                        if decentralized
+                        else (amv.assigned_task.task_id if amv.assigned_task is not None else None)
+                    ),
                     "tasks_done": int(amv.tasks_done),
                     "distance_traveled": float(amv.distance_traveled),
                 }
@@ -1151,8 +1521,8 @@ def main():
             deadlock_count = len(consensus.deadlock_log)
             live_viz.update(t, amvs, tasks, comms, consensus.mt, deadlock_count)
 
-        # Promote any due step-t arrivals into receiver inbox in typed mode
-        if getattr(config, "TYPED_INBOX_ENABLED", False):
+        # Promote any due step-t arrivals into receiver inbox in typed / decentralized mode
+        if decentralized or getattr(config, "TYPED_INBOX_ENABLED", False):
             comms.advance_queue(t)
 
         # ── Early stop when all real tasks complete ───────────────────────────
@@ -1170,11 +1540,20 @@ def main():
                   f"deadlocks={len(consensus.deadlock_log)}  "
                   f"pkt_drop={pkt['drop_rate']:.3f}")
             for amv in amvs:
-                if amv.assigned_task is not None:
-                    dist = np.linalg.norm(amv.position - amv.assigned_task.position)
-                    task_info = f"T{amv.assigned_task.task_id}(d={dist:.0f}m)"
+                if decentralized:
+                    if amv.local_active_tid is not None and amv.local_active_tid in amv.task_specs:
+                        dist = np.linalg.norm(
+                            amv.position - np.asarray(amv.task_specs[amv.local_active_tid].position, dtype=np.float64)
+                        )
+                        task_info = f"T{amv.local_active_tid}(d={dist:.0f}m)"
+                    else:
+                        task_info = "None"
                 else:
-                    task_info = "None"
+                    if amv.assigned_task is not None:
+                        dist = np.linalg.norm(amv.position - amv.assigned_task.position)
+                        task_info = f"T{amv.assigned_task.task_id}(d={dist:.0f}m)"
+                    else:
+                        task_info = "None"
                 print(f"  AMV{amv.amv_id} | {amv.fsm_state:12} | {task_info:22} "
                       f"| done={amv.tasks_done} | E={amv.energy:.0f}%")
             unassigned = [t_.task_id for t_ in tasks
@@ -1479,6 +1858,10 @@ def main():
         "telemetry_metrics": tel_metrics,
         "communication_metrics": comm_report,
     }
+    if decentralized:
+        coord_metrics["unique_tasks_completed"] = int(total_completed)
+        coord_metrics["physical_completion_events"] = physical_completion_events
+        results["coord_metrics"] = coord_metrics
 
     # ── Archive run results for dashboard ────────────────────────────────────
     try:

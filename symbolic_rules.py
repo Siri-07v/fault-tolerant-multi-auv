@@ -102,7 +102,7 @@ class SymbolicRuleEngine:
                 reason="Position data unavailable, allowing by default",
             )
 
-        distance = float(np.linalg.norm(pos - task_pos))
+        distance = float(np.linalg.norm(np.asarray(pos, dtype=np.float64) - np.asarray(task_pos, dtype=np.float64)))
         energy_needed = distance * ENERGY_PER_METER
         energy = getattr(amv, "energy", 100.0)
 
@@ -183,6 +183,8 @@ class SymbolicRuleEngine:
                 reason="Task position unavailable, allowing by default",
             )
 
+        task_pos_arr = np.asarray(task_pos, dtype=np.float64)
+
         for other in all_amvs:
             other_id = getattr(other, "amv_id", -1)
             if other_id == amv_id:
@@ -197,7 +199,7 @@ class SymbolicRuleEngine:
             if other_task_pos is None:
                 continue
 
-            dist = float(np.linalg.norm(task_pos - other_task_pos))
+            dist = float(np.linalg.norm(task_pos_arr - np.asarray(other_task_pos, dtype=np.float64)))
             if dist < COLLISION_RADIUS:
                 return RuleVerdict(
                     allowed=False,
@@ -394,6 +396,160 @@ class SymbolicRuleEngine:
         """Return the speed cap for the given AMV based on its fault state."""
         verdict = self.check_speed_cap(amv)
         return verdict.modification.get("max_speed", 5.0)
+
+    # ── Stage 2C-3: Strictly Local Rule Evaluation (Zero Global State) ──────
+
+    def check_collision_radius_local(self, amv: Any, tk_view: Any) -> RuleVerdict:
+        """Local R5 check using strictly AMV's own `local_task_table` claims/serving."""
+        from simulation import derive_local_task_view
+
+        COLLISION_RADIUS = 50.0
+        amv_id = int(getattr(amv, "amv_id", -1))
+        task_id = int(getattr(tk_view, "tid", getattr(tk_view, "task_id", -1)))
+        task_pos = getattr(tk_view, "position", None)
+        if task_pos is None:
+            return RuleVerdict(
+                allowed=True,
+                rule_name="collision_radius",
+                reason="Task position unavailable, allowing by default",
+            )
+        task_pos_arr = np.asarray(task_pos, dtype=np.float64)
+        local_table = getattr(amv, "local_task_table", {})
+        for other_tid, other_tk in local_table.items():
+            if int(other_tid) == task_id:
+                continue
+            eff_st, eff_own, _ = derive_local_task_view(other_tk)
+            if eff_st not in ("claimed", "serving") or eff_own is None or int(eff_own) == amv_id:
+                continue
+            other_pos_arr = np.asarray(other_tk.spec.position, dtype=np.float64)
+            dist = float(np.linalg.norm(task_pos_arr - other_pos_arr))
+            if dist < COLLISION_RADIUS:
+                return RuleVerdict(
+                    allowed=False,
+                    rule_name="collision_radius",
+                    reason=(
+                        f"Task {task_id} within {dist:.1f}m collision radius "
+                        f"of AMV {eff_own}'s task {other_tid}"
+                    ),
+                )
+        return RuleVerdict(
+            allowed=True,
+            rule_name="collision_radius",
+            reason=f"No local collision conflict for task {task_id}",
+        )
+
+    def check_priority_override_local(
+        self, amv: Any, tk_view: Any, peer_view: Optional[dict] = None
+    ) -> RuleVerdict:
+        """Local R6 check using local waiting_time and LIVE_FRESH neighbor telemetry only."""
+        CRITICAL_WAIT = 40
+        wait = int(getattr(tk_view, "waiting_time", 0))
+        status = str(getattr(tk_view, "status", ""))
+        task_id = int(getattr(tk_view, "tid", getattr(tk_view, "task_id", -1)))
+        if wait > CRITICAL_WAIT and status == "unassigned":
+            candidates = []
+            if getattr(amv, "fsm_state", "") in ("Idle", "Assignment"):
+                candidates.append((int(getattr(amv, "amv_id", -1)), float(getattr(amv, "availability", 0.0))))
+            live_fresh = (peer_view or {}).get("live_fresh_peers", {})
+            for pid, tel in live_fresh.items():
+                if tel.get("fsm_state", "") in ("Idle", "Assignment"):
+                    candidates.append((int(pid), float(tel.get("availability", 0.0))))
+            if candidates:
+                best_id, _ = max(candidates, key=lambda pair: (pair[1], -pair[0]))
+                return RuleVerdict(
+                    allowed=True,
+                    rule_name="priority_override",
+                    reason=f"Task {task_id} waited {wait} timesteps, preferring AMV {best_id}",
+                    modification={"force_assign_to": best_id},
+                )
+        return RuleVerdict(
+            allowed=True,
+            rule_name="priority_override",
+            reason=f"Task {task_id} wait {wait} within normal range",
+        )
+
+    def run_fleet_audit_local(self, amv: Any, peer_view: Optional[dict] = None) -> RuleVerdict:
+        """Local R7 check over self declared state + LIVE_FRESH peers only (excludes STALE/SUSPECT/UNREACHABLE)."""
+        degraded_states = {"actuator_degraded_severe", "sensor_failure"}
+        self_fault = str(getattr(amv, "declared_fault_state", getattr(amv, "fault_state", "normal")))
+        degraded_count = 1 if self_fault in degraded_states else 0
+        live_fresh = (peer_view or {}).get("live_fresh_peers", {})
+        for tel in live_fresh.values():
+            if str(tel.get("fault_state", "normal")) in degraded_states:
+                degraded_count += 1
+        observed_total = 1 + len(live_fresh)
+        is_critical = degraded_count >= 3
+        self.audit_history.append(is_critical)
+        if is_critical:
+            self.fleet_audit_strikes += 1
+            return RuleVerdict(
+                allowed=False,
+                rule_name="fleet_audit",
+                reason=(
+                    f"Local fleet critical: {degraded_count}/{observed_total} fresh AMVs degraded. "
+                    f"Halting new assignments."
+                ),
+                modification={"halt_assignments": True},
+            )
+        self.fleet_audit_strikes = 0
+        return RuleVerdict(
+            allowed=True,
+            rule_name="fleet_audit",
+            reason=f"Local fleet nominal: {degraded_count}/{observed_total} fresh AMVs degraded",
+        )
+
+    def evaluate_fleet_local(self, amv: Any, peer_view: Optional[dict] = None) -> List[RuleVerdict]:
+        """Run local R7 and R8 over AMV's own knowledge + LIVE_FRESH peers only."""
+        amv_id = getattr(amv, "amv_id", None)
+        v7 = self.run_fleet_audit_local(amv, peer_view=peer_view)
+        self._log_verdict(v7, amv_id)
+        v8 = self.check_escalation()
+        self._log_verdict(v8, amv_id)
+        return [v7, v8]
+
+    def evaluate_pre_assignment_local(
+        self,
+        amv: Any,
+        tk_view: Any,
+        peer_view: Optional[dict] = None,
+        remaining_tasks: int = 15,
+    ) -> List[RuleVerdict]:
+        """Run R2, R3, R4, local R5, and local R6 using strictly local & LIVE_FRESH state."""
+        amv_id = getattr(amv, "amv_id", None)
+        verdicts: List[RuleVerdict] = []
+        for rule_fn in (
+            lambda: self.check_depth_entry_veto(amv),
+            lambda: self.check_energy_floor(amv, tk_view, remaining_tasks),
+            lambda: self.check_confidence_gate(amv),
+            lambda: self.check_collision_radius_local(amv, tk_view),
+            lambda: self.check_priority_override_local(amv, tk_view, peer_view),
+        ):
+            v = rule_fn()
+            self._log_verdict(v, amv_id)
+            verdicts.append(v)
+        return verdicts
+
+    def is_assignment_safe_local(
+        self,
+        amv: Any,
+        tk_view: Any,
+        peer_view: Optional[dict] = None,
+        remaining_tasks: int = 15,
+    ) -> bool:
+        """Strictly local assignment safety gate (zero access to global Task/AMV lists)."""
+        verdicts = self.evaluate_pre_assignment_local(
+            amv, tk_view, peer_view=peer_view, remaining_tasks=remaining_tasks
+        )
+        safe = True
+        for v in verdicts:
+            if not v.allowed:
+                safe = False
+                t = int(getattr(amv, "_current_timestep", len(getattr(amv, "fsm_history", []))))
+                print(
+                    f"  [T={t}] AMV{getattr(amv, 'amv_id', -1)} | Rule:{v.rule_name} | "
+                    f"VETO (local) | {v.reason}"
+                )
+        return safe
 
     def get_rule_log_summary(self) -> dict:
         """Return aggregate statistics of all rules fired so far."""

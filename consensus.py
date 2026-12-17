@@ -3,9 +3,48 @@ consensus.py — Miele, Lippi & Gasparri (IEEE TASE 2025) distributed auction
 with EDMC deadlock management and Algorithm 1 pausing.
 """
 import math
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Optional
 import numpy as np
 
 import config
+
+
+@dataclass(frozen=True)
+class OutboundMessageDescriptor:
+    """Pure outbound coordination message descriptor returned by local allocators."""
+
+    sender_id: int
+    target_id: Optional[int]
+    message_type: str
+    payload: dict
+    size_bits: int
+    ttl_steps: int
+
+    def to_dict(self) -> dict:
+        return {
+            "sender_id": int(self.sender_id),
+            "target_id": None if self.target_id is None else int(self.target_id),
+            "message_type": str(self.message_type),
+            "payload": dict(self.payload),
+            "size_bits": int(self.size_bits),
+            "ttl_steps": int(self.ttl_steps),
+        }
+
+
+@dataclass
+class TaskAuctionState:
+    """Independent per-(amv, task) provisional auction settling state."""
+
+    tid: int
+    candidate_owner: Optional[int] = None
+    candidate_price: float = 0.0
+    candidate_coord_seq: int = 0
+    pre_bid_floor_price: float = 0.0
+    last_meaningful_change_ts: int = 0
+    settle_deadline_ts: Optional[int] = None
+    candidate_expires_at: Optional[int] = None
 
 
 # ─── Benefit Function (Equation 20) ────────────────────────────────────────────
@@ -67,7 +106,114 @@ def compute_benefit(amv, task, all_tasks, amvs=None):
         if trust_score < config.TRUST_THRESHOLD:
             benefit = benefit * trust_score
             
-        return benefit
+    return benefit
+
+
+def compute_benefit_local(amv, tk_view, local_non_completed_views, peer_view=None, start_pos=None):
+    """
+    Strictly local Miele benefit function (Stage 2C-3).
+    Reads ONLY `amv`, local non-completed task views, and eligible `LIVE_FRESH`
+    neighbor telemetry (`SUSPECT`, `UNREACHABLE`, `UNKNOWN`, `LIVE_STALE` excluded).
+    """
+    from security.byzantine import ByzantineContext
+
+    with ByzantineContext(amv, tk_view):
+        if config.ALLOCATOR_MODE not in ("auction", "vanilla_auction"):
+            if amv.availability < config.BID_AVAILABILITY_THRESHOLD:
+                return 0.0
+
+        if getattr(tk_view, "is_dummy", False):
+            return 0.0
+
+        pos_ref = start_pos if start_pos is not None else getattr(amv, "estimated_position", amv.position)
+        pos_arr = np.asarray(pos_ref, dtype=np.float64)
+        task_pos_arr = np.asarray(tk_view.position, dtype=np.float64)
+        d_ij = float(np.linalg.norm(pos_arr - task_pos_arr))
+        beta_d = 1.0 / (1.0 + math.exp(config.BENEFIT_A * (d_ij - config.BENEFIT_B)))
+
+        active_views = [v for v in local_non_completed_views if not getattr(v, "is_dummy", False)]
+        waiting_times = np.array([v.waiting_time for v in active_views], dtype=np.float64)
+        norm_tw = float(np.linalg.norm(waiting_times)) if len(waiting_times) else 0.0
+        beta_t = float(tk_view.waiting_time) / norm_tw if norm_tw > 1e-8 else 0.0
+
+        m_active = len(active_views)
+        if tk_view.waiting_time > config.BENEFIT_TW:
+            prio_factor = (
+                tk_view.priority_weight
+                if (config.COMPROMISED_AMVS or config.BYZANTINE_MODE)
+                else 1.0
+            )
+            beta_p = float(m_active - tk_view.arrival_order + 1) * prio_factor
+        else:
+            beta_p = 0.0
+
+        beta_raw = beta_d + beta_t + beta_p
+
+        live_fresh = (peer_view or {}).get("live_fresh_peers", {})
+        if live_fresh:
+            fresh_done = [int(amv.tasks_done)] + [
+                int(tel.get("tasks_done", 0)) for tel in live_fresh.values()
+            ]
+            avg_done = sum(fresh_done) / len(fresh_done)
+            max_done = max(fresh_done) if fresh_done else 1
+            if amv.tasks_done < avg_done:
+                balance_bonus = 1.5 * (1.0 - amv.tasks_done / max(max_done, 1))
+            else:
+                balance_bonus = -0.8 * (amv.tasks_done - avg_done) / max(max_done, 1)
+            beta_raw += balance_bonus
+
+        beta_raw = max(0.0, beta_raw)
+        benefit = beta_raw * float(amv.availability)
+
+        trust_score = float(getattr(amv, "trust_score", 1.0))
+        if trust_score < config.TRUST_THRESHOLD:
+            benefit = benefit * trust_score
+
+        return float(benefit)
+
+
+def compute_adaptive_settle_steps(amv, peer_view: dict, current_t: int) -> int:
+    """
+    Compute reachability- and EWMA-gated settling horizon `T_settle` using ONLY local observations.
+    Permits `T_settle = 0` strictly under confirmed local isolation (`ISOLATED`) or
+    startup-uncontacted zero-peer mode past `PARTITION_STARTUP_GRACE_STEPS` (never for `UNKNOWN`
+    within startup grace or `DEGRADED` with reachable peers).
+    """
+    del current_t
+    reach_active = bool(getattr(config, "REACHABILITY_COORD_ENABLED", False))
+    neg_delayed = bool(getattr(config, "NEGOTIATION_DELAY_ENABLED", False))
+
+    conn_state = amv.get_local_connectivity_state() if reach_active else "CONNECTED"
+    confirmed_isolated = bool(amv.is_locally_isolated())
+    startup_uncontacted_past_grace = (
+        conn_state == "NO_PEERS_DISCOVERED" and bool(getattr(amv, "startup_isolated", False))
+    )
+    permit_zero_settle = confirmed_isolated or startup_uncontacted_past_grace
+
+    if not neg_delayed:
+        if reach_active and permit_zero_settle:
+            return 0
+        return 2 if (reach_active and bool((peer_view or {}).get("suspect_peers"))) else 1
+
+    l_neg = config._compute_ocean_1hop_neg_bound()
+    if not reach_active:
+        return min(
+            int(getattr(config, "ASYNC_SETTLE_MAX_STEPS", 16)),
+            l_neg + int(getattr(config, "ASYNC_SETTLE_MARGIN_STEPS", 2)),
+        )
+
+    if permit_zero_settle:
+        return 0
+
+    base = l_neg + int(getattr(config, "ASYNC_SETTLE_MARGIN_STEPS", 2))
+    q_eff = max(
+        float(getattr(config, "COORD_EWMA_FLOOR", 0.40)),
+        float((peer_view or {}).get("min_active_ewma", 1.0)),
+    )
+    scaled = int(math.ceil(base / q_eff))
+    if (peer_view or {}).get("suspect_peers"):
+        scaled += int(getattr(config, "ASYNC_SETTLE_SUSPECT_BONUS_STEPS", 4))
+    return min(int(getattr(config, "ASYNC_SETTLE_MAX_STEPS", 16)), scaled)
 
 
 # ─── Distributed Auction ───────────────────────────────────────────────────────
@@ -101,6 +247,11 @@ class MieleConsensus:
         self.local_rankings = {i: {} for i in range(n_amvs)}
         self.pending_deadlock_alerts = []
         self.handled_lost_amvs = set()
+
+        # Stage 2C-3: Independent per-AMV per-task async settling & provisional state
+        self.task_auction_states = {i: {} for i in range(n_amvs)}
+        self.provisional_target_tid = {i: None for i in range(n_amvs)}
+        self.coord_diagnostics = defaultdict(int)
 
     # ── Dummy tasks ─────────────────────────────────────────────────────────
 
@@ -604,3 +755,331 @@ class MieleConsensus:
                     and amv.assigned_task.status != "completed"):
                 total += compute_benefit(amv, amv.assigned_task, tasks, amvs=amvs)
         return total
+
+    # ── Stage 2C-3: Decentralized Epistemic & Reachability-Gated Step ───────
+
+    def step_async_for_amv(self, amv, validated_msgs: list, current_timestep: int) -> list:
+        """
+        Pure local per-AMV asynchronous Miele auction step.
+        Accepts strictly `(amv, validated_msgs, current_timestep)` and returns
+        outbound descriptor dicts without touching `comms_mesh`, global `tasks`,
+        or sibling AMV objects.
+        """
+        from simulation import derive_local_task_view
+
+        amv_id = int(amv.amv_id)
+        t_cur = int(current_timestep)
+        states = self.task_auction_states.setdefault(amv_id, {})
+        for tid in sorted(amv.local_task_table.keys()):
+            if tid not in states:
+                states[tid] = TaskAuctionState(tid=int(tid))
+
+        if amv_id not in self.provisional_target_tid:
+            self.provisional_target_tid[amv_id] = None
+
+        outbound = []
+        peer_view = (
+            amv.build_local_epistemic_peer_view(t_cur)
+            if getattr(config, "REACHABILITY_COORD_ENABLED", False)
+            else {
+                "live_fresh_peers": {},
+                "live_stale_peers": set(),
+                "reachable_peers": set(),
+                "suspect_peers": set(),
+                "unreachable_peers": set(),
+                "component_peers": set(),
+                "min_active_ewma": 1.0,
+                "local_connectivity_state": "CONNECTED",
+                "is_locally_partitioned": False,
+                "is_locally_isolated": False,
+                "startup_isolated": False,
+            }
+        )
+
+        # 0. Expire soft-state provisional bids whose TTL elapsed without claim commit
+        for tid, st in states.items():
+            if (
+                st.candidate_owner is not None
+                and st.candidate_expires_at is not None
+                and t_cur > int(st.candidate_expires_at)
+            ):
+                eff_st, _, _ = derive_local_task_view(amv.local_task_table[tid])
+                if eff_st == "unassigned":
+                    st.candidate_owner = None
+                    st.candidate_price = 0.0
+                    st.candidate_coord_seq = 0
+                    st.candidate_expires_at = None
+                    st.last_meaningful_change_ts = t_cur
+                    if self.provisional_target_tid.get(amv_id) == tid:
+                        self.provisional_target_tid[amv_id] = None
+
+        # 1. Process validated inbound coordination messages (1-hop direct only)
+        for msg in validated_msgs:
+            mtype = msg.get("type")
+            tid = int(msg["task_id"])
+            st = states.setdefault(tid, TaskAuctionState(tid=tid))
+
+            if mtype == "task_event":
+                changed, preemption_needed = amv.ingest_task_event(msg, t_cur)
+                ev_status = str(msg["status"])
+                ev_owner = int(msg["amv_id"])
+                if ev_status == "serving":
+                    st.candidate_owner = ev_owner
+                    st.candidate_price = max(float(st.candidate_price), 1e9)
+                    st.candidate_expires_at = None
+                    st.last_meaningful_change_ts = t_cur
+                    if self.provisional_target_tid.get(amv_id) == tid:
+                        self.provisional_target_tid[amv_id] = None
+                elif ev_status == "completed":
+                    st.candidate_owner = ev_owner
+                    st.candidate_expires_at = None
+                    st.last_meaningful_change_ts = t_cur
+                    if self.provisional_target_tid.get(amv_id) == tid:
+                        self.provisional_target_tid[amv_id] = None
+                elif ev_status == "released" and changed:
+                    eff_st, _, _ = derive_local_task_view(amv.local_task_table[tid])
+                    if eff_st == "unassigned":
+                        st.candidate_owner = None
+                        st.candidate_price = float(msg.get("release_floor_price", 0.0))
+                        st.candidate_expires_at = None
+                        st.last_meaningful_change_ts = t_cur
+                elif ev_status == "claimed" and changed:
+                    bid_c = float(msg["slot_dict"]["bid_value"])
+                    eff_st, eff_own, eff_slot = derive_local_task_view(amv.local_task_table[tid])
+                    if eff_st == "claimed" and eff_own is not None:
+                        st.candidate_owner = int(eff_own)
+                        st.candidate_price = max(float(st.candidate_price), float(eff_slot.bid_value))
+                        st.candidate_expires_at = None
+                        st.last_meaningful_change_ts = t_cur
+                    elif bid_c > float(st.candidate_price):
+                        st.candidate_owner = ev_owner
+                        st.candidate_price = bid_c
+                        st.candidate_expires_at = None
+                        st.last_meaningful_change_ts = t_cur
+                    if self.provisional_target_tid.get(amv_id) == tid and ev_owner != amv_id:
+                        self.provisional_target_tid[amv_id] = None
+
+                if preemption_needed:
+                    if amv.fsm_state == config.FSM_REACHING:
+                        lost_tid = amv.local_active_tid
+                        rel_slot = amv.release_current_task_local(
+                            t_cur,
+                            reason=f"preempted_by_task_event_{ev_status}_AMV{ev_owner}",
+                            next_fsm=config.FSM_ASSIGNMENT,
+                        )
+                        if rel_slot is not None:
+                            outbound.append(amv.make_task_event_descriptor(lost_tid, rel_slot, t_cur))
+                    elif amv.fsm_state == config.FSM_SERVING and ev_status == "completed":
+                        lost_tid = amv.local_active_tid
+                        amv.release_current_task_local(
+                            t_cur,
+                            reason=f"aborted_already_completed_T{lost_tid}",
+                            next_fsm=config.FSM_ASSIGNMENT,
+                        )
+
+            elif mtype == "auction":
+                origin = int(msg["amv_id"])
+                c_seq = int(msg["coord_seq"])
+                action = msg.get("action", "bid")
+                eff_st, eff_own, _ = derive_local_task_view(amv.local_task_table[tid])
+
+                if action == "withdraw":
+                    if st.candidate_owner == origin and eff_st == "unassigned":
+                        st.candidate_owner = None
+                        st.candidate_price = float(msg.get("pre_withdraw_floor", 0.0))
+                        st.candidate_coord_seq = c_seq
+                        st.candidate_expires_at = None
+                        st.last_meaningful_change_ts = t_cur
+                    continue
+
+                if eff_st == "completed" or eff_st == "serving":
+                    continue
+
+                bid_val = float(msg["bid_value"])
+                strictly_better_state = (bid_val > float(st.candidate_price) + 1e-12) or (
+                    abs(bid_val - float(st.candidate_price)) <= 1e-12
+                    and (st.candidate_owner is None or origin < int(st.candidate_owner))
+                )
+                if eff_st == "unassigned" and strictly_better_state:
+                    st.candidate_owner = origin
+                    st.candidate_price = bid_val
+                    st.candidate_coord_seq = c_seq
+                    st.candidate_expires_at = t_cur + int(getattr(config, "PROVISIONAL_BID_TTL_STEPS", 20))
+                    st.last_meaningful_change_ts = t_cur
+                    if self.provisional_target_tid.get(amv_id) == tid and origin != amv_id:
+                        self.provisional_target_tid[amv_id] = None
+
+                # Preempt active local claim ONLY in FSM_REACHING (never preempt FSM_SERVING!)
+                beats_active = (bid_val > float(amv.local_current_bid) + 1e-12) or (
+                    abs(bid_val - float(amv.local_current_bid)) <= 1e-12 and origin < amv_id
+                )
+                if (
+                    amv.fsm_state == config.FSM_REACHING
+                    and amv.local_active_tid == tid
+                    and beats_active
+                ):
+                    st.candidate_owner = origin
+                    st.candidate_price = bid_val
+                    st.candidate_coord_seq = c_seq
+                    st.candidate_expires_at = t_cur + int(getattr(config, "PROVISIONAL_BID_TTL_STEPS", 20))
+                    st.last_meaningful_change_ts = t_cur
+                    rel_slot = amv.release_current_task_local(
+                        t_cur, reason=f"outbid_in_reaching_T{tid}", next_fsm=config.FSM_ASSIGNMENT
+                    )
+                    if rel_slot is not None:
+                        outbound.append(
+                            amv.make_task_event_descriptor(
+                                tid, rel_slot, t_cur, release_floor_price=bid_val
+                            )
+                        )
+
+            elif mtype == "outbid":
+                origin = int(msg["winner_id"])
+                origin_bid = float(msg["bid_value"])
+                target_id = msg.get("target_amv_id")
+                beats_local = (origin_bid > float(amv.local_current_bid) + 1e-12) or (
+                    abs(origin_bid - float(amv.local_current_bid)) <= 1e-12 and origin < amv_id
+                )
+                if (
+                    (target_id is None or int(target_id) == amv_id)
+                    and amv.local_active_tid == tid
+                    and beats_local
+                    and amv.fsm_state == config.FSM_REACHING
+                ):
+                    st.candidate_owner = origin
+                    st.candidate_price = max(float(st.candidate_price), origin_bid)
+                    st.candidate_expires_at = t_cur + int(getattr(config, "PROVISIONAL_BID_TTL_STEPS", 20))
+                    st.last_meaningful_change_ts = t_cur
+                    rel_slot = amv.release_current_task_local(
+                        t_cur, reason=f"direct_outbid_T{tid}", next_fsm=config.FSM_ASSIGNMENT
+                    )
+                    if rel_slot is not None:
+                        outbound.append(
+                            amv.make_task_event_descriptor(
+                                tid, rel_slot, t_cur, release_floor_price=origin_bid
+                            )
+                        )
+
+        # 2. Local ownership consistency check (FSM_SERVING protected except completion)
+        if amv.local_active_tid is not None:
+            active_tid = int(amv.local_active_tid)
+            tk = amv.local_task_table[active_tid]
+            eff_st, eff_own, _ = derive_local_task_view(tk)
+            if eff_st == "completed" and amv.fsm_state in (config.FSM_REACHING, config.FSM_SERVING):
+                amv.release_current_task_local(
+                    t_cur,
+                    reason=f"aborted_already_completed_T{active_tid}",
+                    next_fsm=config.FSM_ASSIGNMENT,
+                )
+            elif eff_st in ("claimed", "serving") and eff_own is not None and eff_own != amv_id:
+                if amv.fsm_state == config.FSM_REACHING:
+                    rel_slot = amv.release_current_task_local(
+                        t_cur,
+                        reason=f"preempted_by_slot_winner_AMV{eff_own}",
+                        next_fsm=config.FSM_ASSIGNMENT,
+                    )
+                    if rel_slot is not None:
+                        outbound.append(amv.make_task_event_descriptor(active_tid, rel_slot, t_cur))
+
+        # Keep local summary mirrors updated purely from AMV's local states
+        self.local_prices[amv_id] = {int(t_k): float(s.candidate_price) for t_k, s in states.items()}
+        self.local_assignments[amv_id] = (
+            (int(amv.local_active_tid), float(amv.local_current_bid), float(amv.local_current_bid))
+            if amv.local_active_tid is not None
+            else None
+        )
+
+        # 3. Wake Idle/Patrol -> Assignment if healthy, unpaused & unassigned work exists
+        eligible_unassigned = amv.get_local_unassigned_task_views(current_timestep=t_cur)
+        if getattr(amv, "paused_until_timestep", 0) <= t_cur:
+            if amv.local_active_tid is None and amv.fsm_state in (config.FSM_IDLE, config.FSM_PATROL):
+                if (
+                    eligible_unassigned
+                    and amv.energy > config.ENERGY_REALLOC_THRESHOLD
+                    and amv.availability >= config.BID_AVAILABILITY_THRESHOLD
+                ):
+                    amv.enter_assignment(reason="async_auction_seek", timestep=t_cur)
+
+        # 3b. Withdraw uncommitted provisional bid if AMV exited FSM_ASSIGNMENT or holds a task
+        prov_tid = self.provisional_target_tid.get(amv_id)
+        if prov_tid is not None and (amv.fsm_state != config.FSM_ASSIGNMENT or amv.local_active_tid is not None):
+            st_old = states[prov_tid]
+            if (
+                st_old.candidate_owner == amv_id
+                and derive_local_task_view(amv.local_task_table[prov_tid])[0] == "unassigned"
+            ):
+                floor = float(st_old.pre_bid_floor_price)
+                st_old.candidate_owner = None
+                st_old.candidate_price = floor
+                st_old.candidate_expires_at = None
+                st_old.last_meaningful_change_ts = t_cur
+                outbound.append(amv.make_auction_withdraw_descriptor(prov_tid, floor, t_cur))
+            self.provisional_target_tid[amv_id] = None
+
+        # 4. Bid, withdraw-on-switch, & independent per-task settle check inside FSM_ASSIGNMENT
+        if amv.fsm_state == config.FSM_ASSIGNMENT and amv.local_active_tid is None:
+            if getattr(amv, "paused_until_timestep", 0) > t_cur or amv.energy <= config.ENERGY_REALLOC_THRESHOLD:
+                return outbound
+
+            candidates = amv.get_local_unassigned_task_views(current_timestep=t_cur)
+            non_completed = amv.get_local_non_completed_task_views()
+            remaining_count = len(non_completed)
+
+            best_net = -float("inf")
+            best_tid = None
+            best_benefit = 0.0
+            for tk_view in candidates:
+                if not amv.rule_engine.is_assignment_safe_local(amv, tk_view, peer_view, remaining_count):
+                    continue
+                benefit = compute_benefit_local(amv, tk_view, non_completed, peer_view)
+                st = states[tk_view.tid]
+                ref_price = float(st.pre_bid_floor_price) if st.candidate_owner == amv_id else float(st.candidate_price)
+                net_val = benefit - ref_price
+                if net_val > best_net + 1e-12 or (
+                    abs(net_val - best_net) <= 1e-12 and (best_tid is None or tk_view.tid < best_tid)
+                ):
+                    best_net = net_val
+                    best_tid = tk_view.tid
+                    best_benefit = benefit
+
+            t_settle = compute_adaptive_settle_steps(amv, peer_view, t_cur)
+            prov_tid = self.provisional_target_tid.get(amv_id)
+
+            if prov_tid is not None and (best_tid != prov_tid or best_benefit <= 0.0):
+                st_old = states[prov_tid]
+                if st_old.candidate_owner == amv_id:
+                    floor = float(st_old.pre_bid_floor_price)
+                    st_old.candidate_owner = None
+                    st_old.candidate_price = floor
+                    st_old.candidate_expires_at = None
+                    st_old.last_meaningful_change_ts = t_cur
+                    outbound.append(amv.make_auction_withdraw_descriptor(prov_tid, floor, t_cur))
+                self.provisional_target_tid[amv_id] = None
+
+            if best_tid is not None and best_benefit > 0.0:
+                st = states[best_tid]
+                if self.provisional_target_tid.get(amv_id) != best_tid or st.candidate_owner != amv_id:
+                    st.pre_bid_floor_price = float(st.candidate_price)
+                    new_bid = float(st.candidate_price) + float(config.BENEFIT_EPSILON_A)
+                    bid_desc = amv.make_auction_descriptor(best_tid, new_bid, t_cur)
+                    st.candidate_owner = amv_id
+                    st.candidate_price = new_bid
+                    st.candidate_coord_seq = int(bid_desc["payload"]["coord_seq"])
+                    st.candidate_expires_at = t_cur + int(getattr(config, "PROVISIONAL_BID_TTL_STEPS", 20))
+                    st.last_meaningful_change_ts = t_cur
+                    st.settle_deadline_ts = t_cur + t_settle
+                    self.provisional_target_tid[amv_id] = best_tid
+                    outbound.append(bid_desc)
+
+                if self.provisional_target_tid.get(amv_id) == best_tid and st.candidate_owner == amv_id:
+                    if (t_cur - int(st.last_meaningful_change_ts)) >= t_settle:
+                        slot = amv.commit_local_claim(best_tid, st.candidate_price, t_cur)
+                        st.candidate_expires_at = None
+                        self.provisional_target_tid[amv_id] = None
+                        self.local_assignments[amv_id] = (int(best_tid), float(slot.bid_value), float(best_benefit))
+                        outbound.append(amv.make_task_event_descriptor(best_tid, slot, t_cur))
+            else:
+                if amv.fsm_state == config.FSM_ASSIGNMENT:
+                    amv.enter_idle(reason="no_eligible_local_tasks", timestep=t_cur)
+
+        return outbound

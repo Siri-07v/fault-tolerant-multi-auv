@@ -76,7 +76,30 @@ class TrustScoreTracker:
                     if old_score >= config.TRUST_THRESHOLD and amv.trust_score < config.TRUST_THRESHOLD:
                         if not getattr(amv, 'trust_release_triggered', False):
                             amv.trust_release_triggered = True
-                            if amv.assigned_task is not None:
+                            decentralized = bool(getattr(config, "DECENTRALIZED_COORD_ENABLED", False))
+                            if decentralized:
+                                if getattr(amv, "local_active_tid", None) is not None and amv.fsm_state != config.FSM_SERVING:
+                                    released_tid = int(amv.local_active_tid)
+                                    rel_slot = amv.release_current_task_local(
+                                        current_timestep,
+                                        reason=f"trust_decay_released_task_{released_tid}",
+                                        next_fsm=config.FSM_ASSIGNMENT,
+                                    )
+                                    if rel_slot is not None and hasattr(amv, "_pending_trust_release_descriptors"):
+                                        amv._pending_trust_release_descriptors.append(
+                                            amv.make_task_event_descriptor(released_tid, rel_slot, current_timestep)
+                                        )
+                                    print(f"  [TRUST RELEASE] t={current_timestep}: AMV{amv.amv_id} trust dropped below threshold, releasing local T{released_tid}")
+                                    if trust_release_events is not None:
+                                        trust_release_events.append({
+                                            "timestep": current_timestep,
+                                            "amv_id": amv.amv_id,
+                                            "task_id": released_tid,
+                                            "trust_score": float(amv.trust_score),
+                                            "declared_fault_state": declared,
+                                            "observed_speed": float(observed_speed),
+                                        })
+                            elif amv.assigned_task is not None:
                                 released_task = amv.assigned_task
                                 released_tid = released_task.task_id
                                 released_task.status = "unassigned"

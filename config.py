@@ -292,6 +292,75 @@ STATE_SYNC_COOLDOWN = 16             # Cooldown (steps) between per-peer sync tr
 CBBA_MAX_BUNDLE = 5                  # Bundle cap for baseline CBBA comparisons
 CBBA_KEEPALIVE_INTERVAL = 3          # Keepalive interval (steps) for throttled CBBA
 
+# ─── Stage 2C-3: ERG-AA Epistemic & Reachability-Gated Coordination (opt-in) ───
+REACHABILITY_COORD_ENABLED = False   # Opt-in Stage 2C-3 epistemic & reachability-gated allocation
+ASYNC_SETTLE_MARGIN_STEPS = 2        # Nominal margin above 1-hop delay bound for auction settling
+ASYNC_SETTLE_SUSPECT_BONUS_STEPS = 4 # Additional settle window when any local peer is SUSPECT
+ASYNC_SETTLE_MAX_STEPS = 16          # Hard cap on per-task settling duration (2 * 16 < 35)
+PROVISIONAL_BID_TTL_STEPS = 20       # Soft-state provisional bid TTL (> ASYNC_SETTLE_MAX_STEPS)
+COORD_EWMA_FLOOR = 0.40              # Floor applied to peer EWMA quality when scaling settling
+COORD_RECOVERY_BARRIER_ENABLED = True  # Drop stale pre-recovery frames upon peer reconnection
+AUCTION_MSG_BITS = 512               # Serialized auction/outbid frame size (bits)
+TASK_EVENT_MSG_BITS = 512            # Serialized task_event frame size (bits)
+CBBA_MSG_BITS = 1152                 # Serialized complete sparse CBBA snapshot budget (bits)
+CBBA_TTL_STEPS = 14                  # Explicit CBBA envelope TTL (steps; +3 slack over Scenario 7)
+CBBA_CHUNK_BUFFER_TTL_STEPS = 14     # Incomplete CBBA chunk assembly expiration (steps)
+
+# Representable CBBA binary wire limits (widened 8b+8b chunk headers; 4b AMV ID; 8b task ID)
+MAX_AMV_ID = 15                      # Max representable 4-bit AMV / winner identifier (N_AMVS <= 16)
+MAX_TASK_ID = 255                    # Max representable 8-bit task identifier (N_TASKS <= 256)
+MAX_CBBA_CHUNKS = 255                # Max representable 8-bit chunk count (1..255)
+MAX_CBBA_CHUNK_IDX = 254             # Max representable 0-based chunk index (< MAX_CBBA_CHUNKS)
+CBBA_WIRE_FIXED_BASE_BITS = 396      # 64 env + 4 amv + 16 ts + 16 created + 16 seq + 16 chunk + 8 cnt + 256 hmac
+CBBA_ENTRY_BITS = 44                 # Per active (tid, y, z) entry: 8 tid + 32 float32 + 4 winner_id
+
+
+def _compute_ocean_1hop_delay_bound_for_bits(
+    msg_bits: int,
+    ttl_steps: int | None = None,
+    cap_at_ttl: bool = True,
+) -> int:
+    """Compute worst-case 1-hop OceanEnvironment delivery bound (timesteps) for msg_bits."""
+    quantum_ms = float(TIMESTEP_DURATION_MS)
+    if isinstance(TIMESTEP_DURATION_MS, bool) or not math.isfinite(quantum_ms) or quantum_ms <= 0.0:
+        raise ValueError(f"TIMESTEP_DURATION_MS must be finite and > 0, got {TIMESTEP_DURATION_MS!r}")
+    max_range_m = float(ACOUSTIC_RANGE_SURFACE)
+    min_sound_speed = min(1467.0, float(SOUND_SPEED))
+    if max_range_m <= 0.0 or min_sound_speed <= 0.0:
+        raise ValueError("ACOUSTIC_RANGE_SURFACE and SOUND_SPEED must be > 0")
+    prop_ms = (max_range_m / min_sound_speed) * 1000.0
+    if bool(TX_SERIALIZATION_DELAY_ENABLED):
+        bitrate = float(ACOUSTIC_BITRATE_BPS)
+        bits_f = float(msg_bits)
+        proc_ms = float(COMM_PROCESSING_DELAY_MS)
+        if bitrate <= 0.0 or bits_f <= 0.0 or proc_ms < 0.0:
+            raise ValueError("Invalid bitrate/message-bits/processing-delay configuration")
+        ser_ms = (bits_f / bitrate) * 1000.0
+    else:
+        ser_ms = 0.0
+        proc_ms = 0.0
+    jitter_ms = float(COMM_JITTER_MS)
+    if jitter_ms < 0.0 or not math.isfinite(jitter_ms):
+        raise ValueError(f"COMM_JITTER_MS must be finite and >= 0, got {COMM_JITTER_MS!r}")
+    d_ocean = int(math.ceil((prop_ms + ser_ms + proc_ms + jitter_ms) / quantum_ms))
+    if cap_at_ttl and bool(MESSAGE_TTL_ENABLED) and ttl_steps is not None:
+        ttl_i = int(ttl_steps)
+        if ttl_i < 1:
+            raise ValueError(f"ttl_steps must be >= 1, got {ttl_steps!r}")
+        return min(d_ocean, ttl_i)
+    return d_ocean
+
+
+def _compute_ocean_1hop_neg_bound(msg_bits: int | None = None, cap_at_ttl: bool = True) -> int:
+    """Compute worst-case 1-hop coordination delivery bound (timesteps) for Stage 2C-3."""
+    if msg_bits is None:
+        bits = int(max(AUCTION_MSG_BITS, TASK_EVENT_MSG_BITS))
+        ttl = int(NEGOTIATION_TTL_STEPS)
+    else:
+        bits = int(msg_bits)
+        ttl = int(CBBA_TTL_STEPS if bits == int(CBBA_MSG_BITS) else NEGOTIATION_TTL_STEPS)
+    return _compute_ocean_1hop_delay_bound_for_bits(bits, ttl_steps=ttl, cap_at_ttl=cap_at_ttl)
+
 
 def _compute_ocean_1hop_delay_bound() -> int:
     """Compute conservative worst-case 1-hop telemetry delivery bound (timesteps) inside OceanEnvironment."""
@@ -333,6 +402,8 @@ def validate_stage2c_config():
         "PARTITION_AWARE_ENABLED",
         "STATE_SYNC_ENABLED",
         "NEIGHBOR_REACHABILITY_ENABLED",
+        "REACHABILITY_COORD_ENABLED",
+        "COORD_RECOVERY_BARRIER_ENABLED",
     )
     for name in bool_flags:
         if not isinstance(globals()[name], bool):
@@ -470,6 +541,121 @@ def validate_stage2c_config():
             raise ValueError(
                 f"STATE_SYNC_ENABLED=True requires {', '.join(missing)} to be True"
             )
+
+    # Stage 2C-3 Tier A: General ergonomic/packet-budget sanity checks (run regardless of flag)
+    for name in ("ASYNC_SETTLE_MARGIN_STEPS", "ASYNC_SETTLE_SUSPECT_BONUS_STEPS"):
+        val = globals()[name]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{name} must be an int >= 0, got {val!r}")
+    for name in (
+        "ASYNC_SETTLE_MAX_STEPS",
+        "PROVISIONAL_BID_TTL_STEPS",
+        "CBBA_TTL_STEPS",
+        "CBBA_CHUNK_BUFFER_TTL_STEPS",
+    ):
+        val = globals()[name]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(f"{name} must be an int >= 1, got {val!r}")
+    for name in ("AUCTION_MSG_BITS", "TASK_EVENT_MSG_BITS", "CBBA_MSG_BITS"):
+        val = globals()[name]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 64:
+            raise ValueError(f"{name} must be an int >= 64, got {val!r}")
+    if (
+        isinstance(COORD_EWMA_FLOOR, bool)
+        or not isinstance(COORD_EWMA_FLOOR, (int, float))
+        or not math.isfinite(float(COORD_EWMA_FLOOR))
+        or not (0.0 < float(COORD_EWMA_FLOOR) <= 1.0)
+    ):
+        raise ValueError(f"COORD_EWMA_FLOOR must be finite and in (0.0, 1.0], got {COORD_EWMA_FLOOR!r}")
+
+    # Stage 2C-3 Tier B: Dependencies, timing margins, & representable bit-width limits
+    if REACHABILITY_COORD_ENABLED:
+        missing_2c3 = [
+            flag for flag in (
+                "DECENTRALIZED_COORD_ENABLED",
+                "LOCAL_TASK_STATE_ENABLED",
+                "NEIGHBOR_REACHABILITY_ENABLED",
+            )
+            if not globals()[flag]
+        ]
+        if missing_2c3:
+            raise ValueError(
+                f"REACHABILITY_COORD_ENABLED=True requires {', '.join(missing_2c3)} to be True"
+            )
+        if ASYNC_SETTLE_MARGIN_STEPS > ASYNC_SETTLE_MAX_STEPS:
+            raise ValueError(
+                f"ASYNC_SETTLE_MARGIN_STEPS ({ASYNC_SETTLE_MARGIN_STEPS}) must be <= "
+                f"ASYNC_SETTLE_MAX_STEPS ({ASYNC_SETTLE_MAX_STEPS})"
+            )
+        if ASYNC_SETTLE_SUSPECT_BONUS_STEPS >= ASYNC_SETTLE_MAX_STEPS:
+            raise ValueError(
+                f"ASYNC_SETTLE_SUSPECT_BONUS_STEPS ({ASYNC_SETTLE_SUSPECT_BONUS_STEPS}) must be < "
+                f"ASYNC_SETTLE_MAX_STEPS ({ASYNC_SETTLE_MAX_STEPS})"
+            )
+        if 2 * ASYNC_SETTLE_MAX_STEPS >= DEADLOCK_ASSIGN_TIMEOUT:
+            raise ValueError(
+                f"2 * ASYNC_SETTLE_MAX_STEPS ({2 * ASYNC_SETTLE_MAX_STEPS}) must be strictly < "
+                f"DEADLOCK_ASSIGN_TIMEOUT ({DEADLOCK_ASSIGN_TIMEOUT})"
+            )
+        if PROVISIONAL_BID_TTL_STEPS <= ASYNC_SETTLE_MAX_STEPS:
+            raise ValueError(
+                f"PROVISIONAL_BID_TTL_STEPS ({PROVISIONAL_BID_TTL_STEPS}) must be strictly > "
+                f"ASYNC_SETTLE_MAX_STEPS ({ASYNC_SETTLE_MAX_STEPS})"
+            )
+        if NEGOTIATION_DELAY_ENABLED:
+            l_neg = _compute_ocean_1hop_neg_bound()
+            if ASYNC_SETTLE_MAX_STEPS < l_neg + ASYNC_SETTLE_MARGIN_STEPS:
+                raise ValueError(
+                    f"ASYNC_SETTLE_MAX_STEPS ({ASYNC_SETTLE_MAX_STEPS}) must be >= "
+                    f"l_neg + ASYNC_SETTLE_MARGIN_STEPS ({l_neg + ASYNC_SETTLE_MARGIN_STEPS})"
+                )
+
+        # Representable bit-width & fleet/task CBBA capacity checks
+        if isinstance(N_AMVS, bool) or not isinstance(N_AMVS, int) or not (1 <= N_AMVS <= MAX_AMV_ID + 1):
+            raise ValueError(
+                f"N_AMVS ({N_AMVS!r}) must be in [1, {MAX_AMV_ID + 1}] for 4-bit AMV/winner IDs"
+            )
+        if isinstance(N_TASKS, bool) or not isinstance(N_TASKS, int) or not (1 <= N_TASKS <= MAX_TASK_ID + 1):
+            raise ValueError(
+                f"N_TASKS ({N_TASKS!r}) must be in [1, {MAX_TASK_ID + 1}] for 8-bit task IDs"
+            )
+        fixed_cbba_bits = CBBA_WIRE_FIXED_BASE_BITS + 16 * N_AMVS
+        min_cbba_bits = fixed_cbba_bits + CBBA_ENTRY_BITS
+        if CBBA_MSG_BITS < min_cbba_bits:
+            raise ValueError(
+                f"CBBA_MSG_BITS ({CBBA_MSG_BITS}) must be >= {min_cbba_bits} "
+                f"(fixed={fixed_cbba_bits} + entry={CBBA_ENTRY_BITS} at N_AMVS={N_AMVS})"
+            )
+        entries_per_chunk = (CBBA_MSG_BITS - fixed_cbba_bits) // CBBA_ENTRY_BITS
+        worst_case_entries = min(N_TASKS, N_AMVS * CBBA_MAX_BUNDLE)
+        required_chunks = max(1, math.ceil(worst_case_entries / entries_per_chunk))
+        if required_chunks > MAX_CBBA_CHUNKS:
+            raise ValueError(
+                f"CBBA worst-case snapshot ({worst_case_entries} entries at {entries_per_chunk}/chunk) "
+                f"requires {required_chunks} chunks > MAX_CBBA_CHUNKS ({MAX_CBBA_CHUNKS})"
+            )
+        if CBBA_CHUNK_BUFFER_TTL_STEPS < CBBA_TTL_STEPS:
+            raise ValueError(
+                f"CBBA_CHUNK_BUFFER_TTL_STEPS ({CBBA_CHUNK_BUFFER_TTL_STEPS}) must be >= "
+                f"CBBA_TTL_STEPS ({CBBA_TTL_STEPS})"
+            )
+        if MESSAGE_TTL_ENABLED:
+            for msg_name, msg_bits in (
+                ("AUCTION_MSG_BITS", AUCTION_MSG_BITS),
+                ("TASK_EVENT_MSG_BITS", TASK_EVENT_MSG_BITS),
+            ):
+                bound = _compute_ocean_1hop_neg_bound(msg_bits, cap_at_ttl=False)
+                if NEGOTIATION_TTL_STEPS < bound + 1:
+                    raise ValueError(
+                        f"NEGOTIATION_TTL_STEPS ({NEGOTIATION_TTL_STEPS}) must be >= "
+                        f"1-hop bound + 1 ({bound + 1}) for {msg_name}={msg_bits}"
+                    )
+            cbba_bound = _compute_ocean_1hop_neg_bound(CBBA_MSG_BITS, cap_at_ttl=False)
+            if CBBA_TTL_STEPS < cbba_bound + 1:
+                raise ValueError(
+                    f"CBBA_TTL_STEPS ({CBBA_TTL_STEPS}) must be >= "
+                    f"1-hop bound + 1 ({cbba_bound + 1}) for CBBA_MSG_BITS={CBBA_MSG_BITS}"
+                )
     return True
 
 
